@@ -26,7 +26,7 @@ public record SubscribeSignalEffect(
     string SignalName, Guid WorkflowInstanceId,
     string ActivityId, Guid HostActivityInstanceId) : IInfrastructureEffect;
 public record UnsubscribeSignalEffect(
-    string SignalName, Guid WorkflowInstanceId, string ActivityId) : IInfrastructureEffect;
+    string SignalName, Guid WorkflowInstanceId, string ActivityId, Guid HostActivityInstanceId) : IInfrastructureEffect;
 public record ThrowSignalEffect(string SignalName) : IInfrastructureEffect;
 
 // Child workflows
@@ -34,6 +34,15 @@ public record StartChildWorkflowEffect(
     Guid ChildInstanceId, string ProcessDefinitionKey,
     ExpandoObject InputVariables, string ParentActivityId,
     Guid ParentActivityInstanceId) : IInfrastructureEffect;
+/// <summary>A call activity was cancelled: its child instance is cancelled too (#847).</summary>
+public record CancelChildWorkflowEffect(Guid ChildInstanceId, string Reason) : IInfrastructureEffect;
+
+// Custom tasks
+/// <summary>
+/// A custom task was cancelled while a dispatch held it: that dispatch stops waiting and tells its
+/// worker to cancel the handler's token (#786).
+/// </summary>
+public record CancelCustomTaskEffect(Guid ActivityInstanceId, Guid DispatchId) : IInfrastructureEffect;
 
 // Parent notifications
 public record NotifyParentCompletedEffect(
@@ -49,7 +58,10 @@ public record RegisterUserTaskEffect(
     string? Assignee, IReadOnlyList<string> CandidateGroups,
     IReadOnlyList<string> CandidateUsers,
     IReadOnlyList<string>? ExpectedOutputVariables) : IInfrastructureEffect;
-public record CompleteUserTaskPersistenceEffect(Guid ActivityInstanceId) : IInfrastructureEffect;
+/// <summary>Closes the task record with its final state: Completed, Failed or Cancelled.</summary>
+public record CompleteUserTaskPersistenceEffect(
+    Guid ActivityInstanceId,
+    UserTaskLifecycleState FinalState = UserTaskLifecycleState.Completed) : IInfrastructureEffect;
 public record UpdateUserTaskClaimEffect(
     Guid ActivityInstanceId, string? ClaimedBy,
     UserTaskLifecycleState TaskState) : IInfrastructureEffect;
@@ -69,3 +81,10 @@ public record NotifyParentEscalationRaisedEffect(
 
 // Event publishing
 public record PublishDomainEventEffect(IDomainEvent Event) : IInfrastructureEffect;
+
+// Instance migration (#1069): a waiting user task's id or assignment changed with the version.
+public record RedefineUserTaskEffect(
+    Guid ActivityInstanceId, string ActivityId,
+    string? Assignee, IReadOnlyList<string> CandidateGroups,
+    IReadOnlyList<string> CandidateUsers,
+    IReadOnlyList<string>? ExpectedOutputVariables) : IInfrastructureEffect;

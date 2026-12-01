@@ -15,7 +15,8 @@ public abstract class ExternalTaskHandler
     /// band: the engine stops waiting and the activity stays active, with no timeout, until
     /// something reports it through the REST API (<c>POST /Execution/complete-activity</c> or
     /// <c>fail-activity</c>, quoting <see cref="ExternalTaskContext.ActivityInstanceId"/>). A
-    /// redelivery can still run the handler again, so record the task idempotently first.
+    /// redelivery while the task waits is skipped, but a run interrupted before it deferred is
+    /// delivered again, so record the task idempotently first.
     /// </summary>
     public static readonly IDictionary<string, object?> Deferred = new Dictionary<string, object?>();
 
@@ -32,9 +33,10 @@ public abstract class ExternalTaskHandler
     /// Throw <see cref="ExternalTaskFailedException"/> to fail the task with a BPMN error code; any
     /// other exception fails it with code <c>500</c>.
     /// <paramref name="cancellationToken"/> fires when the engine stops waiting for the task
-    /// (timeout, engine shutdown), the worker loses its connection, or the host stops; the
-    /// task is then delivered again, so an <see cref="OperationCanceledException"/> from it is
-    /// not reported as a failure. Delivery is at-least-once, so handlers must be idempotent: key
+    /// (timeout, engine shutdown), the process cancels the activity (an interrupting boundary
+    /// event, for example), the worker loses its connection, or the host stops; the task is then
+    /// delivered again unless the activity was cancelled, so an
+    /// <see cref="OperationCanceledException"/> from it is not reported as a failure. Delivery is at-least-once, so handlers must be idempotent: key
     /// external side effects by <see cref="ExternalTaskContext.ActivityInstanceId"/>.
     /// </summary>
     public abstract Task<IDictionary<string, object?>> ExecuteAsync(

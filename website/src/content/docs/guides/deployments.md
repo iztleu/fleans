@@ -3,6 +3,9 @@ title: Deploy approvals and environments
 description: Require reviewers to approve a deploy, and promote a version from dev to test to prod.
 ---
 
+A new version applies to instances started after it; running instances stay on their version
+unless you [migrate them](/fleans/guides/instance-migration/).
+
 Out of the box a deploy is immediate: whoever clicks **Deploy** in the editor (or calls
 `POST /Definitions/deploy`) puts a new version live. Two opt-in settings change that:
 
@@ -91,7 +94,9 @@ test's lists `prod`:
 | `Fleans__Environment__PromotionTargets__0__Scope` | *Optional.* Scope to request. |
 
 Use `__1__`, `__2__`, … for more targets. The Admin UI checks the list at startup (unique names,
-absolute URLs) and refuses to start on a mistake.
+absolute URLs) and refuses to start on a mistake. If the target has authentication on, its
+client-credentials identity needs the `deployer` [role](/fleans/reference/authorization/) there, because
+submitting a request can deploy, plus `operator` for the environments board's reads.
 
 With targets configured, each version on the **Workflows** page gets **Promote**. Pick the target,
 add a note and promote: the Admin UI reads that version's BPMN from this cluster and submits it to

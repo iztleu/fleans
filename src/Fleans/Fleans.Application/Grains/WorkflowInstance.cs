@@ -3,10 +3,12 @@ using Fleans.Domain.Activities;
 using Fleans.Domain.Aggregates;
 using Fleans.Domain.Effects;
 using Fleans.Domain.Events;
+using Fleans.Domain.InstanceMigration;
 using Fleans.Domain.States;
 using Fleans.Application.Adapters;
 using Fleans.Application.Conditions;
 using Fleans.Application.Effects;
+using Fleans.Application.ExternalTasks;
 using Fleans.Application.Logging;
 using Fleans.Application.Observability;
 using Fleans.Application.Abstractions.Events;
@@ -41,7 +43,7 @@ namespace Fleans.Application.Grains;
 //                                         (ClaimUserTask, UnclaimUserTask, CompleteUserTask); state
 //                                         queries (GetState, GetVariable, GetVariables,
 //                                         GetActiveActivities, GetCompletedActivities,
-//                                         GetConditionSequenceStates, SetConditionSequenceResult,
+//                                         GetConditionSequenceStates,
 //                                         FindForkByToken); request-context / scope utilities.
 //   * WorkflowInstance.Infrastructure.cs — private infrastructure (RunExecutionLoop,
 //                                         ResolveExternalCompletions, ComputeTransitionsForEntries,
@@ -152,6 +154,14 @@ public partial class WorkflowInstance :
 
     /// <summary>Picks this instance's projector bucket (<see cref="ProjectorOptions.BucketFor"/>, #1011).</summary>
     private readonly ProjectorOptions _projectorOptions;
+    private readonly ExternalTaskOptions _externalTaskOptions;
+
+    /// <summary>
+    /// Custom tasks this activation published, by the dispatch id each was claimed for in the same
+    /// journal batch (#818), and whether a delivery has taken that claim. In memory only: a task
+    /// published by an earlier activation is claimed under a new dispatch id.
+    /// </summary>
+    private readonly Dictionary<Guid, bool> _customTaskReservations = new();
 
     /// <summary>The instance is terminal and asked to be deactivated once idle (#860).</summary>
     private bool _terminalDeactivationRequested;
@@ -163,6 +173,13 @@ public partial class WorkflowInstance :
 
     private IGrainTimer? _snapshotRetryTimer;
     private int _snapshotRetryAttempt;
+
+    /// <summary>
+    /// A call-activity child's start is journaled but not run yet (#838): the root-scope entry
+    /// effects it still has to perform, and the zero-delay timer that runs it.
+    /// </summary>
+    private IReadOnlyList<IInfrastructureEffect>? _deferredStartEffects;
+    private IGrainTimer? _deferredStartTimer;
 
     /// <summary>The main turn has applied events to State that are not drained into the journal yet.</summary>
     private bool HasUndrainedEvents => _execution is not null && _execution.GetUncommittedEvents().Count > 0;
@@ -184,6 +201,7 @@ public partial class WorkflowInstance :
         IOptions<WorkflowVariablesOptions> variablesOptions,
         IOptions<WorkerEvaluatorOptions> evaluatorOptions,
         IOptions<ProjectorOptions> projectorOptions,
+        IOptions<ExternalTaskOptions> externalTaskOptions,
         IConditionExpressionEvaluator conditionEvaluator,
         IMappingExpressionEvaluator mappingEvaluator)
     {
@@ -198,6 +216,7 @@ public partial class WorkflowInstance :
         _effectDispatcher = effectDispatcher;
         _maxVariablesSizeBytes = variablesOptions.Value.MaxSizeBytes;
         _projectorOptions = projectorOptions.Value;
+        _externalTaskOptions = externalTaskOptions.Value;
     }
 
     public override async Task OnActivateAsync(CancellationToken cancellationToken)
@@ -234,9 +253,9 @@ public partial class WorkflowInstance :
             PendingExternalEvent inMemory = payload switch
             {
                 Fleans.Domain.Events.PendingChildCompletedPayload p =>
-                    new PendingChildCompleted(p.ParentActivityId, p.ChildVariables) { OperationId = opKey },
+                    new PendingChildCompleted(p.ChildWorkflowInstanceId, p.ParentActivityId, p.ChildVariables) { OperationId = opKey },
                 Fleans.Domain.Events.PendingChildFailedPayload p =>
-                    new PendingChildFailed(p.ParentActivityId, new Exception(p.ExceptionMessage)) { OperationId = opKey },
+                    new PendingChildFailed(p.ChildWorkflowInstanceId, p.ParentActivityId, new Exception(p.ExceptionMessage)) { OperationId = opKey },
                 Fleans.Domain.Events.PendingSignalDeliveryPayload p =>
                     new PendingSignalDelivery(p.ActivityId, p.HostActivityInstanceId) { OperationId = opKey },
                 Fleans.Domain.Events.PendingBoundarySignalFiredPayload p =>
@@ -658,6 +677,7 @@ public partial class WorkflowInstance :
         ThrowIfStateReloaded();
         await EnsureWorkflowDefinitionAsync();
         _execution ??= new WorkflowExecution(State, _workflowDefinition!, _mappingEvaluator);
+        await RunDeferredStartIfPending();
     }
 
     /// <summary>
@@ -698,6 +718,37 @@ public partial class WorkflowInstance :
         using var scope = BeginWorkflowScope();
         LogWorkflowStarted();
 
+        if (parent is not null)
+        {
+            // A call-activity child (#838): journal the start and run it in a turn of its own. The
+            // parent is inside its turn awaiting this call, so a child that completes, fails or
+            // escalates before its first wait state would call back into a parent that cannot
+            // process the callback until this call returns — both sides would wait for the
+            // response timeout.
+            await DrainSettledEvents();
+            _deferredStartEffects = scopeEntryEffects;
+            _deferredStartTimer = this.RegisterGrainTimer(
+                RunDeferredStartTimer,
+                state: new object(),
+                options: new GrainTimerCreationOptions
+                {
+                    DueTime = TimeSpan.Zero,
+                    Period = Timeout.InfiniteTimeSpan,
+                    Interleave = false
+                });
+            LogChildStartDeferred(parent.InstanceId, parent.ActivityId);
+            return;
+        }
+
+        await RunStartedExecution(scopeEntryEffects);
+    }
+
+    /// <summary>
+    /// Runs a just-started instance until it waits: arms the root-scope listeners, runs the
+    /// execution loop and drains what the run queued.
+    /// </summary>
+    private async Task RunStartedExecution(IReadOnlyList<IInfrastructureEffect> scopeEntryEffects)
+    {
         // Root-scope entry effects: event sub-process timer/message listener registrations.
         if (scopeEntryEffects.Count > 0)
         {
@@ -707,6 +758,38 @@ public partial class WorkflowInstance :
 
         await RunExecutionLoop();
         await ProcessPendingEvents();
+    }
+
+    private Task RunDeferredStartTimer(object state, CancellationToken cancellationToken) =>
+        RunDeferredStartIfPending();
+
+    /// <summary>
+    /// Runs a call-activity child's deferred start (#838) once: from its zero-delay timer, or from
+    /// the next call that changes the instance if that call arrives first, so the call sees the
+    /// child already running. A run that throws reports the child as failed to the parent, as the
+    /// failed start call did before.
+    /// </summary>
+    private async Task RunDeferredStartIfPending()
+    {
+        if (_deferredStartEffects is not { } effects)
+            return;
+        _deferredStartEffects = null;
+        _deferredStartTimer?.Dispose();
+        _deferredStartTimer = null;
+
+        SetWorkflowRequestContext();
+        using var scope = BeginWorkflowScope();
+        LogChildStartRunning();
+        try
+        {
+            await RunStartedExecution(effects);
+        }
+        catch (Exception ex) when (ex is not WorkflowInstanceStaleException
+            && State.ParentWorkflowInstanceId is { } parentId && !State.IsCompleted)
+        {
+            LogChildStartRunFailed(ex);
+            await PerformEffects([new NotifyParentFailedEffect(parentId, State.ParentActivityId!, ex)]);
+        }
     }
 
     private async ValueTask<IWorkflowDefinition> GetWorkflowDefinition()
@@ -863,7 +946,7 @@ public partial class WorkflowInstance :
     {
         LogCompleteActivationCondition(activityId, activityInstanceId, result);
 
-        var joinState = State.GetComplexGatewayJoinState(activityId);
+        var joinState = _execution!.GetComplexGatewayJoinStateFor(activityInstanceId);
         if (joinState is null || joinState.HasFired)
         {
             LogComplexGatewayActivationConditionLateCallback(activityInstanceId);
@@ -875,14 +958,13 @@ public partial class WorkflowInstance :
                 activityInstanceId, joinState.WaitingTokenCount, joinState.ActivationCondition);
             return;
         }
-        _execution!.MarkComplexGatewayJoinFired(activityId);
         LogComplexGatewayActivationConditionMet(
             joinState.ActivationCondition, activityInstanceId, joinState.WaitingTokenCount);
 
-        _execution!.CompleteComplexGatewayJoin(activityId);
+        _execution!.FireComplexGatewayJoin(activityInstanceId);
     }
 
-    public async Task OnChildWorkflowCompleted(string operationId, string parentActivityId, ExpandoObject childVariables)
+    public async Task OnChildWorkflowCompleted(string operationId, Guid childWorkflowInstanceId, string parentActivityId, ExpandoObject childVariables)
     {
         LogChildWorkflowCompletedQueued(parentActivityId);
 
@@ -903,13 +985,13 @@ public partial class WorkflowInstance :
         // (c) Fresh → durably persist + enqueue.
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await EnqueueDurable(operationId,
-            new PendingChildCompletedPayload(parentActivityId, childVariables),
-            new PendingChildCompleted(parentActivityId, childVariables) { OperationId = operationId },
+            new PendingChildCompletedPayload(parentActivityId, childVariables, childWorkflowInstanceId),
+            new PendingChildCompleted(childWorkflowInstanceId, parentActivityId, childVariables) { OperationId = operationId },
             tcs);
         await tcs.Task;
     }
 
-    public async Task OnChildWorkflowFailed(string operationId, string parentActivityId, Exception exception)
+    public async Task OnChildWorkflowFailed(string operationId, Guid childWorkflowInstanceId, string parentActivityId, Exception exception)
     {
         LogChildWorkflowFailedQueued(parentActivityId);
 
@@ -927,8 +1009,8 @@ public partial class WorkflowInstance :
 
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await EnqueueDurable(operationId,
-            new PendingChildFailedPayload(parentActivityId, exception.Message),
-            new PendingChildFailed(parentActivityId, exception) { OperationId = operationId },
+            new PendingChildFailedPayload(parentActivityId, exception.Message, childWorkflowInstanceId),
+            new PendingChildFailed(childWorkflowInstanceId, parentActivityId, exception) { OperationId = operationId },
             tcs);
         await tcs.Task;
     }
@@ -966,9 +1048,82 @@ public partial class WorkflowInstance :
         return await resultTcs.Task;
     }
 
+    // ── Instance migration (#1069) ──────────────────────────────────────
+
+    public async Task<InstanceMigrationResult> Migrate(string migrationId, MigrationPlan plan, bool dryRun)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(migrationId);
+        ArgumentNullException.ThrowIfNull(plan);
+        await EnsureExecution();
+        SetWorkflowRequestContext();
+        using var scope = BeginWorkflowScope();
+
+        var instanceId = this.GetPrimaryKey();
+        var sourceId = State.ProcessDefinitionId;
+        var processKey = _workflowDefinition!.WorkflowId;
+
+        // Idempotent (stream-redelivery guard set, docs/conventions/invariants.md): the same
+        // migration id, or the same target and mapping as the last migration, changes nothing.
+        if (State.HasMigration(migrationId) || IsLastMigration(plan))
+        {
+            LogMigrationRepeated(migrationId, plan.TargetProcessDefinitionId);
+            if (!dryRun)
+                FleansDiagnostics.OnInstanceMigration("already_migrated", processKey);
+            return new InstanceMigrationResult(instanceId, InstanceMigrationOutcome.AlreadyMigrated,
+                sourceId, plan.TargetProcessDefinitionId, []);
+        }
+
+        var target = await _definitions.GetAsync(plan.TargetProcessDefinitionId);
+
+        if (dryRun)
+        {
+            var problems = _execution!.ValidateMigration(plan, target);
+            return new InstanceMigrationResult(instanceId,
+                problems.Count == 0 ? InstanceMigrationOutcome.Migratable : InstanceMigrationOutcome.Rejected,
+                sourceId, plan.TargetProcessDefinitionId, problems);
+        }
+
+        LogMigrationStarted(sourceId, plan.TargetProcessDefinitionId, migrationId, plan.Mappings.Count, plan.UpdateEventTriggers);
+        IReadOnlyList<IInfrastructureEffect> effects;
+        try
+        {
+            effects = _execution!.Migrate(plan, target, migrationId);
+        }
+        catch (InstanceMigrationRejectedException ex)
+        {
+            LogMigrationRejected(migrationId, plan.TargetProcessDefinitionId,
+                string.Join(",", ex.Rejections.Select(r => r.Code).Distinct()));
+            FleansDiagnostics.OnInstanceMigration("rejected", processKey);
+            return new InstanceMigrationResult(instanceId, InstanceMigrationOutcome.Rejected,
+                sourceId, plan.TargetProcessDefinitionId, ex.Rejections.ToList());
+        }
+
+        // InstanceMigrated is durable before any subscription changes (persist before external
+        // calls); then every later transition — including a failure the effects report — runs on
+        // the target definition.
+        await DrainAndRaiseEvents();
+        _workflowDefinition = target;
+        _execution = new WorkflowExecution(State, target, _mappingEvaluator);
+        SetWorkflowRequestContext();
+
+        await PerformEffects(effects);
+        await ResolveExternalCompletions();
+        await RunExecutionLoop();
+        await ProcessPendingEvents();
+
+        return new InstanceMigrationResult(instanceId, InstanceMigrationOutcome.Migrated,
+            sourceId, plan.TargetProcessDefinitionId, []);
+    }
+
+    private bool IsLastMigration(MigrationPlan plan)
+        => State.ProcessDefinitionId == plan.TargetProcessDefinitionId
+           && State.Migrations.LastOrDefault() is { } last
+           && last.TargetProcessDefinitionId == plan.TargetProcessDefinitionId
+           && last.Mappings.SequenceEqual(plan.RenamingMappings());
+
     // ── Event Handling ──────────────────────────────────────────────────
 
-    public async Task<TimeSpan?> HandleTimerFired(string timerActivityId, Guid hostActivityInstanceId)
+    public async Task<TimeSpan?> HandleTimerFired(string timerActivityId, Guid hostActivityInstanceId, DateTimeOffset? dueAt = null)
     {
         await EnsureExecution();
         SetWorkflowRequestContext();
@@ -987,7 +1142,24 @@ public partial class WorkflowInstance :
             return null;
         }
 
-        var effects = _execution.HandleTimerFired(timerActivityId, hostActivityInstanceId);
+        // Every effect dispatched in this turn — including cleanups when a scope or the whole
+        // workflow completes as a result — skips unregistering this timer (see FiredTimer).
+        _firedTimer = (timerActivityId, hostActivityInstanceId);
+        try
+        {
+            return await RunTimerFired(timerActivityId, hostActivityInstanceId, dueAt);
+        }
+        finally
+        {
+            _firedTimer = null;
+        }
+    }
+
+    private (string TimerActivityId, Guid HostActivityInstanceId)? _firedTimer;
+
+    private async Task<TimeSpan?> RunTimerFired(string timerActivityId, Guid hostActivityInstanceId, DateTimeOffset? dueAt)
+    {
+        var effects = _execution!.HandleTimerFired(timerActivityId, hostActivityInstanceId, dueAt);
 
         // Intercept RegisterTimerEffect for cycle re-registration: return the DueTime
         // instead of calling callbackGrain.Activate() — avoids Orleans non-reentrant
@@ -1013,21 +1185,37 @@ public partial class WorkflowInstance :
         await ResolveExternalCompletions();
         await RunExecutionLoop();
         await ProcessPendingEvents();
-        return cycleReRegistration;
+
+        // A cycle timer whose fire ended the workflow must not be re-armed on the terminal instance.
+        return State.IsCompleted ? null : cycleReRegistration;
     }
 
-    public async Task HandleMessageDelivery(string activityId, Guid hostActivityInstanceId, ExpandoObject variables)
+    public async Task<bool> HandleMessageDelivery(string activityId, Guid hostActivityInstanceId, ExpandoObject variables)
     {
         EnsureVariablesWithinLimit(variables);
+        // A subscription left behind by an instance that was since purged: nothing to deliver to.
+        if (_workflowDefinition is null && State.ProcessDefinitionId is null)
+        {
+            LogStaleMessageDeliveryIgnored(activityId, hostActivityInstanceId);
+            return false;
+        }
         await EnsureExecution();
         SetWorkflowRequestContext();
         using var scope = BeginWorkflowScope();
 
-        var effects = _execution!.HandleMessageDelivery(activityId, hostActivityInstanceId, variables);
+        // Consumed = the delivery changed the instance. Every path that acts on a message emits an
+        // event; a stale target (finished catch, closed scope, interrupting handler already
+        // running) emits none, and the correlation grain then reports the message undelivered (#847).
+        var eventCountBefore = _execution!.GetUncommittedEvents().Count;
+        var effects = _execution.HandleMessageDelivery(activityId, hostActivityInstanceId, variables);
+        var consumed = _execution.GetUncommittedEvents().Count > eventCountBefore;
+        if (!consumed)
+            LogStaleMessageDeliveryIgnored(activityId, hostActivityInstanceId);
         await PerformEffects(effects);
         await ResolveExternalCompletions();
         await RunExecutionLoop();
         await ProcessPendingEvents();
+        return consumed;
     }
 
     public async Task HandleBoundaryMessageFired(string boundaryActivityId, Guid hostActivityInstanceId)
@@ -1080,6 +1268,55 @@ public partial class WorkflowInstance :
             new PendingBoundarySignalFired(boundaryActivityId, hostActivityInstanceId) { OperationId = opKey },
             tcs);
         await tcs.Task;
+    }
+
+    // ── Custom-task claims (#818) ────────────────────────────────────────
+
+    public async Task<CustomTaskTake> TakeCustomTask(Guid activityInstanceId, Guid reservation)
+    {
+        await EnsureExecution();
+        SetWorkflowRequestContext();
+        using var scope = BeginWorkflowScope();
+
+        // The first delivery of a task this activation published: the reservation's claim is
+        // journaled with the publish, so this renews it only when half its lease is gone.
+        var dispatchId = _customTaskReservations.TryGetValue(reservation, out var taken) && !taken
+            ? reservation
+            : Guid.NewGuid();
+        var result = _execution!.ClaimCustomTask(activityInstanceId, dispatchId, _externalTaskOptions.WorkerTimeout);
+        await ProcessPendingEvents();
+        ThrowIfStateReloaded();
+
+        if (result == CustomTaskClaimResult.Granted && dispatchId == reservation)
+            _customTaskReservations[reservation] = true;
+        else if (result == CustomTaskClaimResult.Finished)
+            _customTaskReservations.Remove(reservation);
+        return new CustomTaskTake(result, dispatchId);
+    }
+
+    public async Task<CustomTaskClaimResult> ClaimCustomTask(Guid activityInstanceId, Guid dispatchId, TimeSpan? lease)
+    {
+        await EnsureExecution();
+        SetWorkflowRequestContext();
+        using var scope = BeginWorkflowScope();
+
+        var result = _execution!.ClaimCustomTask(activityInstanceId, dispatchId, lease);
+        await ProcessPendingEvents();
+        // The append conflicted with another activation's (#845): its claim is journaled behind
+        // the other writer's batch, where Apply keeps an earlier claim. This dispatch may not hold
+        // the task, so it must not run it; the redelivery asks the next activation.
+        ThrowIfStateReloaded();
+        return result;
+    }
+
+    public async Task ReleaseCustomTaskClaim(Guid activityInstanceId, Guid dispatchId)
+    {
+        await EnsureExecution();
+        SetWorkflowRequestContext();
+        using var scope = BeginWorkflowScope();
+
+        _execution!.ReleaseCustomTaskClaim(activityInstanceId, dispatchId);
+        await ProcessPendingEvents();
     }
 
     // ── User Task Lifecycle ──────────────────────────────────────────────
@@ -1152,6 +1389,18 @@ public partial class WorkflowInstance :
         LogUserTaskCancelAttempt(activityInstanceId, reason);
 
         var effects = _execution!.CancelUserTask(activityInstanceId, reason);
+        await PerformEffects(effects);
+        await ProcessPendingEvents();
+    }
+
+    public async Task CancelFromParent(string reason)
+    {
+        await EnsureExecution();
+        SetWorkflowRequestContext();
+        using var scope = BeginWorkflowScope();
+        LogCancelFromParent(reason);
+
+        var effects = _execution!.CancelInstance(reason);
         await PerformEffects(effects);
         await ProcessPendingEvents();
     }
@@ -1261,18 +1510,11 @@ public partial class WorkflowInstance :
             variables);
     }
 
-    public async ValueTask SetConditionSequenceResult(Guid activityInstanceId, string sequenceId, bool result)
-    {
-        await EnsureExecution();
-        _execution!.EvaluateConditionSequence(activityInstanceId, sequenceId, result);
-        await ProcessPendingEvents();
-    }
-
     public ValueTask<GatewayForkState?> FindForkByToken(Guid tokenId)
         => ValueTask.FromResult(State.FindForkByToken(tokenId));
 
-    public ValueTask<ComplexGatewayJoinState?> GetComplexGatewayJoinState(string gatewayActivityId)
-        => ValueTask.FromResult(State.GetComplexGatewayJoinState(gatewayActivityId));
+    public ValueTask<ComplexGatewayJoinState?> GetComplexGatewayJoinState(Guid joinActivityInstanceId)
+        => ValueTask.FromResult(_execution!.GetComplexGatewayJoinStateFor(joinActivityInstanceId));
 
     private sealed class WorkflowInstanceEffectContext : IEffectContext
     {
@@ -1283,6 +1525,10 @@ public partial class WorkflowInstance :
         public IGrainFactory GrainFactory => _grain._grainFactory;
 
         public Guid WorkflowInstanceId => _grain.GetPrimaryKey();
+
+        public bool IsInstanceTerminal => _grain.State.IsCompleted;
+
+        public (string TimerActivityId, Guid HostActivityInstanceId)? FiredTimer => _grain._firedTimer;
 
         public Task PersistStateAsync() => _grain.DrainAndRaiseEvents();
 

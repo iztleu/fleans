@@ -3,6 +3,7 @@ using Fleans.Application.Effects;
 using Fleans.Application.ExternalTasks;
 using Fleans.Application.ExternalTasks.Grpc;
 using Fleans.Application.Grains;
+using Fleans.Application.InstanceMigration;
 using Fleans.Application.Projections;
 using Fleans.Application.StartEvents;
 using Microsoft.Extensions.DependencyInjection;
@@ -32,6 +33,12 @@ namespace Fleans.Application
                 .Validate(o => o.BucketCount > 0, "Fleans:Signals:BucketCount must be greater than 0.")
                 .Validate(o => o.DeliveryConcurrency > 0, "Fleans:Signals:DeliveryConcurrency must be greater than 0.")
                 .ValidateOnStart();
+
+            services.AddOptions<TimerDeliveryOptions>()
+                .BindConfiguration(TimerDeliveryOptions.SectionName)
+                .Validate(o => o.DeliveryConcurrency > 0, "Fleans:Timers:DeliveryConcurrency must be greater than 0.")
+                .ValidateOnStart();
+            services.AddSingleton<TimerDeliveryLimiter>();
 
             services.AddOptions<DeploymentApprovalOptions>()
                 .BindConfiguration(DeploymentApprovalOptions.SectionName)
@@ -69,6 +76,13 @@ namespace Fleans.Application
             // The gRPC worker connections this process holds (Fleans.Api's ExternalTaskWorkerGrpcService).
             services.AddSingleton<ExternalTaskWorkerConnections>();
 
+            services.AddOptions<InstanceMigrationOptions>()
+                .BindConfiguration(InstanceMigrationOptions.SectionName)
+                .Validate(o => o.MaxBatchSize >= 1, "Fleans:Migration:MaxBatchSize must be at least 1.")
+                .Validate(o => o.MaxParallelism >= 1, "Fleans:Migration:MaxParallelism must be at least 1.")
+                .ValidateOnStart();
+            services.AddSingleton<IInstanceMigrationService, InstanceMigrationService>();
+
             services.AddSingleton<IWorkflowCommandService, WorkflowCommandService>();
             services.AddSingleton<ICompensationLogService, CompensationLogService>();
             services.AddSingleton<WorkflowDefinitionCache>();
@@ -85,6 +99,7 @@ namespace Fleans.Application
             services.AddSingleton<IEffectHandler, SignalEffectHandler>();
             services.AddSingleton<IEffectHandler, UserTaskEffectHandler>();
             services.AddSingleton<IEffectHandler, WorkflowLifecycleEffectHandler>();
+            services.AddSingleton<IEffectHandler, CustomTaskEffectHandler>();
         }
     }
 }

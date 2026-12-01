@@ -83,18 +83,17 @@ public class SplitRoleTopologyTests : WorkflowE2ETestBase
 
         await WaitForProbeEventAsync(probeKey, "started", TimeSpan.FromSeconds(20));
 
-        // 75s, not 30s: an interrupting boundary timer currently stalls ~30s on a
-        // WorkflowInstance <-> TimerCallbackGrain call cycle (HandleTimerFired -> Cancel on the
-        // grain that is awaiting HandleTimerFired) until the Orleans response timeout breaks it.
-        // See #785.
+        // Under the 30s Orleans response timeout on purpose: the fired timer's own unregister is
+        // skipped, so HandleTimerFired never calls back into the TimerCallbackGrain awaiting it
+        // (#785). A regression of that call cycle stalls ~30s and fails here.
         var state = await ApiClient.WaitForCompletionAsync(
-            started.WorkflowInstanceId, timeout: TimeSpan.FromSeconds(75));
+            started.WorkflowInstanceId, timeout: TimeSpan.FromSeconds(25));
         state.AssertCompletedActivities("timeoutPath", "endTimeout");
         state.AssertNotCompleted("normalPath", "endNormal");
         state.AssertVariableEquals("timedOut", "True");
 
-        // Let the worker finish (or observe a cancellation, once #786 lands) and prove the
-        // late report didn't change the finished instance.
+        // Let the worker observe the cancellation (#786) and prove nothing it might still
+        // report changes the finished instance.
         await WaitForProbeEventAsync(
             probeKey, e => e.Event is "completed" or "cancelled", TimeSpan.FromSeconds(30));
         await Task.Delay(TimeSpan.FromSeconds(2));
@@ -107,11 +106,8 @@ public class SplitRoleTopologyTests : WorkflowE2ETestBase
             "The interrupted task's late output mapping must not be applied.");
     }
 
-    // Plan 58 target behaviour: interrupting the activity cancels the token handed to the handler.
-    // Today the engine tells the worker to cancel only on timeout or deactivation, so the probe runs
-    // to completion.
+    // Plan 58: interrupting the activity cancels the token handed to the handler (#786).
     [TestMethod]
-    [Ignore("Engine gap #786: interrupting a custom-task activity does not signal the handler's CancellationToken.")]
     public async Task BoundaryTimer_InterruptingCustomTask_CancelsHandlerToken()
     {
         await WaitForCatalogEntryAsync(ProbeTaskType);
@@ -136,8 +132,8 @@ public class SplitRoleTopologyTests : WorkflowE2ETestBase
             "The handler's CancellationToken must fire when the boundary timer interrupts the task.");
     }
 
-    // Role mismatch fails loudly. Plan 41's startup PlacementRoleAssertion is currently dead
-    // code (#787), so this exercises the explicit Fleans:Role validation that does run, against the
+    // Role mismatch fails loudly. The explicit Fleans:Role validation is the only role check (the
+    // assembly-scanning placement assertion was removed in #787), exercised against the
     // real binary: an engine worker started with the retired Plugin role refuses to boot with an
     // explicit error instead of joining the cluster under the wrong role.
     [TestMethod]

@@ -71,6 +71,7 @@ internal static class FleanModelConfiguration
             entity.Ignore(e => e.AppliedOperations);
             entity.Ignore(e => e.DetachedScopes);
             entity.Ignore(e => e.HasPrunedHistory);
+            entity.Ignore(e => e.Migrations);
 
             entity.HasMany(e => e.TimerCycleTracking)
                 .WithOne()
@@ -103,6 +104,9 @@ internal static class FleanModelConfiguration
             // Grain state only — the activity's io-mapping input scope, restored from the journal.
             entity.Ignore(e => e.InputScopeId);
             entity.Ignore(e => e.ExecutionVariablesId);
+            // Grain state only — the dispatch holding a custom task (#818), restored from the journal.
+            entity.Ignore(e => e.CustomTaskClaimId);
+            entity.Ignore(e => e.CustomTaskClaimUntil);
         });
 
         modelBuilder.Entity<WorkflowVariablesState>(entity =>
@@ -148,7 +152,8 @@ internal static class FleanModelConfiguration
         modelBuilder.Entity<ComplexGatewayJoinState>(entity =>
         {
             entity.ToTable("ComplexGatewayJoinStates");
-            entity.HasKey(e => new { e.WorkflowInstanceId, e.GatewayActivityId });
+            // One join per gateway and scope instance (#839): the first arriving token names it.
+            entity.HasKey(e => new { e.WorkflowInstanceId, e.FirstActivityInstanceId });
 
             entity.Property(e => e.GatewayActivityId).HasMaxLength(256);
             entity.Property(e => e.ActivationCondition).HasMaxLength(1024);
@@ -176,6 +181,8 @@ internal static class FleanModelConfiguration
 
             entity.Property(e => e.TimerActivityId).HasMaxLength(256);
             entity.Property(e => e.TimerExpression).HasMaxLength(512);
+            // Read only by the engine from the snapshot (Orleans binary), never from this table (#1137).
+            entity.Ignore(e => e.FiredDueAt);
         });
 
         modelBuilder.Entity<TimerStartEventSchedulerState>(entity =>
@@ -238,7 +245,7 @@ internal static class FleanModelConfiguration
         {
             sub.ToTable("SignalSubscriptions");
             // Bucket second: the broadcast clear deletes by (SignalName, Bucket) on the key's prefix.
-            sub.HasKey(s => new { s.SignalName, s.Bucket, s.WorkflowInstanceId, s.ActivityId });
+            sub.HasKey(s => new { s.SignalName, s.Bucket, s.WorkflowInstanceId, s.ActivityId, s.HostActivityInstanceId });
             sub.Property(s => s.SignalName).HasMaxLength(512);
             sub.Property(s => s.ActivityId).HasMaxLength(256);
         });

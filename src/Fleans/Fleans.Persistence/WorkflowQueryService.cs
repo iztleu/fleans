@@ -308,6 +308,37 @@ public class WorkflowQueryService : IWorkflowQueryService
             .FirstOrDefaultAsync();
     }
 
+    public async Task<string?> GetProcessDefinitionId(string key, int version)
+    {
+        await using var db = await _dbContextFactory.CreateDbContextAsync();
+
+        return await db.ProcessDefinitions
+            .Where(p => p.ProcessDefinitionKey == key && p.Version == version)
+            .Select(p => p.ProcessDefinitionId)
+            .FirstOrDefaultAsync();
+    }
+
+    public async Task<IReadOnlyList<Guid>> GetRunningInstanceIds(string processDefinitionId, Guid? afterId, int limit)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        await using var db = await _dbContextFactory.CreateDbContextAsync();
+
+        var query = RunningInstances(db, processDefinitionId);
+        if (afterId is { } after)
+            query = query.Where(w => w.Id.CompareTo(after) > 0);
+
+        return await query.OrderBy(w => w.Id).Select(w => w.Id).Take(limit).ToListAsync();
+    }
+
+    public async Task<int> CountRunningInstances(string processDefinitionId)
+    {
+        await using var db = await _dbContextFactory.CreateDbContextAsync();
+        return await RunningInstances(db, processDefinitionId).CountAsync();
+    }
+
+    private static IQueryable<WorkflowInstanceState> RunningInstances(FleanQueryDbContext db, string processDefinitionId)
+        => db.WorkflowInstances.Where(w => w.ProcessDefinitionId == processDefinitionId && w.IsStarted && !w.IsCompleted);
+
     public async Task<PagedResult<UserTaskResponse>> GetPendingUserTasks(
         string? assignee, string? candidateGroup, PageRequest page)
     {
@@ -317,12 +348,12 @@ public class WorkflowQueryService : IWorkflowQueryService
         // Layer 1: provider-specific base query. PG injects JSON-text LIKE conditions via
         // raw SQL (FromSqlInterpolated); SQLite returns a plain AsQueryable() and relies on
         // the in-memory filter path below. See IUserTaskFilterStrategy / #415.
-        // "Pending" excludes terminal tasks. Completed / failed / cancelled tasks are all
-        // projected as TaskState=Completed (CompleteUserTaskPersistenceEffect) and retained
-        // for audit — they must not surface here (matches GetUserTask).
+        // "Pending" excludes terminal tasks. Completed / failed / cancelled tasks keep their
+        // final state (CompleteUserTaskPersistenceEffect) and are retained for audit — they
+        // must not surface here (matches GetUserTask).
         // Composes on top of the PG FromSqlInterpolated base as a WHERE clause.
         var baseQuery = _userTaskFilter.GetFilteredBase(db, assignee, candidateGroup)
-            .Where(t => t.TaskState != UserTaskLifecycleState.Completed);
+            .Where(t => (t.TaskState == UserTaskLifecycleState.Created || t.TaskState == UserTaskLifecycleState.Claimed));
 
         // Layer 2: Sieve for sort + any caller-supplied filters (e.g. TaskState).
         var sieveModel = new SieveModel
@@ -391,7 +422,7 @@ public class WorkflowQueryService : IWorkflowQueryService
         // returned from active-task lookups — callers receive null (→ 404).
         var task = await db.UserTasks
             .FirstOrDefaultAsync(t => t.ActivityInstanceId == activityInstanceId
-                && t.TaskState != UserTaskLifecycleState.Completed);
+                && (t.TaskState == UserTaskLifecycleState.Created || t.TaskState == UserTaskLifecycleState.Claimed));
 
         return task is null ? null : ToUserTaskDto(task);
     }
@@ -408,7 +439,7 @@ public class WorkflowQueryService : IWorkflowQueryService
 
         return await db.UserTasks
             .Where(t => t.WorkflowInstanceId == workflowInstanceId
-                        && t.TaskState != UserTaskLifecycleState.Completed)
+                        && (t.TaskState == UserTaskLifecycleState.Created || t.TaskState == UserTaskLifecycleState.Claimed))
             .ToListAsync();
     }
 

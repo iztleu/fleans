@@ -16,7 +16,7 @@ public record CompletedActivityTransitions(
     string ActivityId,
     IReadOnlyList<ActivityTransition> Transitions);
 
-public class WorkflowExecution
+public partial class WorkflowExecution
 {
     private readonly WorkflowInstanceState _state;
     private readonly IWorkflowDefinition _definition;
@@ -25,7 +25,6 @@ public class WorkflowExecution
     // Domain services
     private readonly UserTaskLifecycle _userTasks;
     private readonly MultiInstanceCoordinator _multiInstance;
-    private readonly BoundaryEventHandler _boundaryEvents;
 
     /// <summary>Evaluates <c>fleans:ioMapping</c> sources; required only by definitions that have mappings.</summary>
     private readonly IMappingExpressionEvaluator? _mappingEvaluator;
@@ -39,7 +38,6 @@ public class WorkflowExecution
 
         _userTasks = new UserTaskLifecycle(state, Emit);
         _multiInstance = new MultiInstanceCoordinator(state, Emit);
-        _boundaryEvents = new BoundaryEventHandler(state, Emit);
     }
 
     /// <summary>
@@ -53,7 +51,6 @@ public class WorkflowExecution
 
         _userTasks = new UserTaskLifecycle(state, Emit);
         _multiInstance = new MultiInstanceCoordinator(state, Emit);
-        _boundaryEvents = new BoundaryEventHandler(state, Emit);
     }
 
     /// <summary>
@@ -437,6 +434,9 @@ public class WorkflowExecution
                 .Select(w => w.CurrentHandlerInstanceId!.Value))
             .ToHashSet();
 
+        // A finished host's timer tracking goes too: every tick for it is stale anyway (#1137).
+        _state.RemoveTimerTrackingOfFinishedHosts();
+
         return _state.RemoveFinishedHistory(entry =>
             entry.ErrorCode is not null
             || IsRootEndEvent(entry)
@@ -455,11 +455,29 @@ public class WorkflowExecution
         return false;
     }
 
+    /// <summary>
+    /// True when the entry ended a token in the root scope: an end event, or — the implicit end of
+    /// BPMN §13.2 — any other completed activity with no outgoing sequence flow (#1127). Event
+    /// sub-process hosts, compensation handlers and cancelled entries end no token of the main flow.
+    /// </summary>
     private bool IsRootEndEvent(ActivityInstanceEntry entry)
+        => _definition.FindScopeForActivity(entry.ActivityId) is { IsRootScope: true } && EndsTokenOfItsScope(entry);
+
+    /// <summary>The scope-agnostic half of <see cref="IsRootEndEvent"/>.</summary>
+    private bool EndsTokenOfItsScope(ActivityInstanceEntry entry)
     {
         var scope = _definition.FindScopeForActivity(entry.ActivityId);
-        return scope is { IsRootScope: true }
-            && scope.GetActivity(entry.ActivityId) is (EndEvent or EscalationEndEvent or Activities.CompensationEndEvent);
+        if (scope is null) return false;
+
+        var activity = scope.GetActivity(entry.ActivityId);
+        if (activity is EndEvent or EscalationEndEvent or Activities.CompensationEndEvent
+            or TerminateEndEvent or SignalEndEvent)
+            return true;
+
+        return entry.IsCompleted && !entry.IsCancelled
+            && activity is not (EventSubProcess or CompensationBoundaryEvent)
+            && !scope.Activities.OfType<CompensationBoundaryEvent>().Any(b => b.HandlerActivityId == activity.ActivityId)
+            && !scope.SequenceFlows.Any(sf => sf.Source.ActivityId == activity.ActivityId);
     }
 
     // ── Transaction Sub-Process outcome domain methods ───────────────────────
@@ -588,9 +606,8 @@ public class WorkflowExecution
 
         // Spawn the CancelBoundaryEvent in the parent scope with the parent's variables.
         // Transaction variables are intentionally discarded on cancel per the BPMN spec.
-        var parentVariablesId = txHostEntry.ScopeId.HasValue
-            ? _state.GetEntry(txHostEntry.ScopeId.Value).VariablesId
-            : _state.GetRootVariablesId();
+        // The boundary runs in the scope the Transaction host itself runs in.
+        var parentVariablesId = txHostEntry.VariablesId;
 
         Emit(new ActivitySpawned(
             ActivityInstanceId: Guid.NewGuid(),
@@ -672,9 +689,8 @@ public class WorkflowExecution
             $"Interrupted by error boundary '{errorBoundary.ActivityId}'"));
         effects.AddRange(BuildBoundaryUnsubscribeEffects(txHostEntry.ActivityId, txHostEntry));
 
-        var parentVariablesId = txHostEntry.ScopeId.HasValue
-            ? _state.GetEntry(txHostEntry.ScopeId.Value).VariablesId
-            : _state.GetRootVariablesId();
+        // The boundary runs in the scope the Transaction host itself runs in.
+        var parentVariablesId = txHostEntry.VariablesId;
 
         Emit(new ActivitySpawned(
             ActivityInstanceId: Guid.NewGuid(),
@@ -723,8 +739,10 @@ public class WorkflowExecution
         {
             var completedEntry = _state.GetEntry(completed.ActivityInstanceId);
 
-            // Failed or cancelled entries don't transition
-            if (completedEntry.ErrorCode is not null || completedEntry.IsCancelled)
+            // Failed or cancelled entries don't transition, and nothing spawns into a scope that
+            // a terminate end event ended.
+            if (completedEntry.ErrorCode is not null || completedEntry.IsCancelled
+                || _terminatedScopes.Contains(completedEntry.ScopeId))
                 continue;
 
             foreach (var transition in completed.Transitions)
@@ -877,8 +895,8 @@ public class WorkflowExecution
                     // marked completed yet — exclude it from the check.
                     var otherActive = _state.GetActiveActivities()
                         .Any(e => e.ActivityInstanceId != activityInstanceId);
-                    if (otherActive)
-                        break; // Defer — workflow will complete when last EndEvent fires
+                    if (otherActive || _transitionsPending)
+                        break; // Defer — TryDeferredWorkflowCompletion completes it at the end of the loop
 
                     // Unregister any still-armed root-scope event sub-process listeners.
                     effects.AddRange(BuildEventSubProcessPeerUnregisterEffects(
@@ -1003,8 +1021,30 @@ public class WorkflowExecution
                     effects.AddRange(ProcessThrowEscalation(throwEscalation, activityInstanceId));
                     break;
 
+                case ThrowErrorCommand throwError:
+                    // An error end event fails itself, so the error takes the failed-task path:
+                    // boundary, error event sub-process, or the parent of a call activity (#843).
+                    if (_state.FindEntry(activityInstanceId) is { IsCompleted: false } thrower)
+                    {
+                        var code = throwError.ErrorCode ?? UnnamedErrorCode;
+                        effects.AddRange(FailActivity(thrower.ActivityId, activityInstanceId,
+                            new BpmnErrorActivityException(code,
+                                $"Error end event '{thrower.ActivityId}' threw error '{code}'")));
+                    }
+                    break;
+
+                case TerminateScopeCommand:
+                    effects.AddRange(TerminateScope(activityInstanceId));
+                    break;
+
                 case DiscardLateTokenCommand discard:
                     Emit(new ActivityCancelled(activityInstanceId, discard.Reason));
+                    if (_state.FindEntry(activityInstanceId) is { } lateEntry
+                        && _state.GetComplexGatewayJoinState(lateEntry.ActivityId, lateEntry.ScopeId) is { HasFired: true })
+                    {
+                        Emit(new ComplexGatewayJoinStateTokenIncremented(lateEntry.ActivityId, lateEntry.ScopeId));
+                        RemoveComplexGatewayJoinIfDone(lateEntry.ActivityId, lateEntry.ScopeId);
+                    }
                     break;
 
                 case RegisterConditionalWatcherCommand conditionalWatcher:
@@ -1137,7 +1177,7 @@ public class WorkflowExecution
     private void PerformCompensationWalk(Guid throwerActivityInstanceId, string? targetActivityRef)
     {
         var throwerEntry = _state.GetEntry(throwerActivityInstanceId);
-        var scopeId = throwerEntry.ScopeId; // null = root scope
+        var scopeId = CompensationScopeOf(throwerEntry); // null = root scope
 
         var scopeDef = GetScopeDefinition(scopeId);
 
@@ -1200,28 +1240,18 @@ public class WorkflowExecution
         // Find the handler activity definition in the scope
         var handlerActivity = scopeDef.GetActivity(boundary.HandlerActivityId);
 
-        // Create a child variable scope seeded with the snapshot variables
+        // parent → snapshot scope → handler scope. The handler reads the parent's current
+        // variables, so it sees side effects that earlier handlers in this walk merged back
+        // (#326); the snapshot scope overlays them, so on a shared key the handler sees the value
+        // at the compensated activity's completion, not a later overwrite or another loop
+        // iteration's value (#841). The handler's own writes stay in its own scope, which is all
+        // that merges back — the snapshot's stale values never overwrite the parent.
+        var parentVariablesId = CompensationWalkVariablesId(scopeId);
+        var snapshotVariablesId = Guid.NewGuid();
+        Emit(new ChildVariableScopeCreated(snapshotVariablesId, parentVariablesId));
+        Emit(new VariablesMerged(snapshotVariablesId, snapshot.VariablesSnapshot));
         var handlerVariablesId = Guid.NewGuid();
-        // For sub-process scopes the host entry inherits the parent's VariablesId, but the
-        // activities inside use an internal scope created by ProcessOpenSubProcess. Use the
-        // first non-handler entry's VariablesId to get that internal scope.
-        var parentVariablesId = scopeId.HasValue
-            ? (_state.GetEntriesInScope(scopeId.Value)
-                   .Where(e => !e.IsCompensationHandler)
-                   .Select(e => (Guid?)e.VariablesId)
-                   .FirstOrDefault()
-               ?? _state.GetEntry(scopeId.Value).VariablesId)
-            : _state.GetRootVariablesId();
-
-        Emit(new ChildVariableScopeCreated(handlerVariablesId, parentVariablesId));
-        Emit(new VariablesMerged(handlerVariablesId, snapshot.VariablesSnapshot));
-
-        // Overlay the parent scope's current variables so this handler sees changes
-        // made by previous compensation handlers in the same walk. Without this,
-        // each handler would only see the original snapshot and miss side-effects
-        // from earlier handlers that were already merged back to the parent scope.
-        var parentVariables = _state.GetVariableState(parentVariablesId).Variables;
-        Emit(new VariablesMerged(handlerVariablesId, parentVariables));
+        Emit(new ChildVariableScopeCreated(handlerVariablesId, snapshotVariablesId));
 
         // Spawn the handler activity
         var handlerInstanceId = Guid.NewGuid();
@@ -1235,7 +1265,8 @@ public class WorkflowExecution
             TokenId: null));
 
         Emit(new CompensationHandlerSpawned(
-            handlerInstanceId, snapshot.ActivityDefinitionId, handlerActivity.ActivityId, scopeId));
+            handlerInstanceId, snapshot.ActivityDefinitionId, handlerActivity.ActivityId, scopeId,
+            snapshot.ActivityInstanceId));
         // Apply(CompensationHandlerSpawned) sets CurrentHandlerInstanceId and marks entry as handler
     }
 
@@ -1243,25 +1274,45 @@ public class WorkflowExecution
     /// Called from HandleScopeCompletions (grain infrastructure) after CompleteFinishedSubProcessScopes
     /// to check if the active compensation handler has finished, and if so advance the walk.
     /// Returns the thrower's instance ID if the walk completed (so the caller can compute transitions),
-    /// or null if the walk is still in progress or was not active.
+    /// or null if the walk is still in progress, failed, or was not active.
+    /// <para>
+    /// A handler that failed ends the walk, and the failure becomes the thrower's (#1135): the
+    /// thrower fails like any other activity, so an error boundary event or error event
+    /// sub-process can catch it and the instance fails once nothing else is active. A Transaction
+    /// whose cancellation could not be compensated ends in Hazard instead of Cancelled.
+    /// </para>
     /// </summary>
-    public Guid? AdvanceCompensationWalkIfHandlerCompleted()
+    public (Guid? CompletedThrowerId, IReadOnlyList<IInfrastructureEffect> Effects) AdvanceCompensationWalkIfHandlerCompleted()
     {
         var walk = _state.GetActiveWalkWithHandler();
-        if (walk is null) return null;
+        if (walk is null) return (null, []);
 
         var handlerEntry = _state.FindEntry(walk.CurrentHandlerInstanceId.Value);
-        if (handlerEntry is null || !handlerEntry.IsCompleted) return null;
+        if (handlerEntry is null || !handlerEntry.IsCompleted) return (null, []);
 
         if (handlerEntry.ErrorCode is not null)
         {
+            var errorMessage = handlerEntry.ErrorMessage ?? "Compensation handler failed";
             Emit(new CompensationWalkFailed(
                 walk.ScopeId,
                 walk.CurrentHandlerInstanceId.Value,
                 handlerEntry.ErrorCode,
-                handlerEntry.ErrorMessage ?? "Compensation handler failed"));
-            Emit(new WorkflowCompleted());
-            return null;
+                errorMessage));
+
+            var failedThrower = _state.FindEntry(walk.ThrowerActivityInstanceId);
+            if (failedThrower is { IsCompleted: false })
+                return (null, FailActivity(failedThrower.ActivityId, failedThrower.ActivityInstanceId,
+                    new CustomTaskFailedActivityException(handlerEntry.ErrorCode, errorMessage)));
+
+            // A cancel end event is complete before its walk starts, so nothing is left to fail:
+            // the Transaction itself takes the failure (ActivatePendingHazardBoundaries).
+            if (walk.ScopeId is Guid txId
+                && _state.HasActiveEntry(txId)
+                && _state.TransactionOutcomes.TryGetValue(txId, out var outcome)
+                && outcome.Outcome == TransactionOutcome.Cancelled)
+                SetTransactionOutcomeHazard(txId, handlerEntry.ErrorCode, errorMessage);
+
+            return (null, []);
         }
 
         // Handler completed successfully; find the compensable activity def ID via the boundary.
@@ -1271,25 +1322,27 @@ public class WorkflowExecution
         var boundary = scopeDef.Activities.OfType<Activities.CompensationBoundaryEvent>()
             .FirstOrDefault(b => b.HandlerActivityId == handlerActivityId);
 
-        if (boundary is not null)
+        if (boundary is not null && walk.CurrentCompensatedActivityInstanceId is Guid compensatedId)
         {
-            Emit(new CompensationEntryMarkedCompensated(boundary.AttachedToActivityId, scopeId));
+            Emit(new CompensationEntryMarkedCompensated(boundary.AttachedToActivityId, scopeId, compensatedId));
         }
 
-        // Propagate the handler's variable changes up to the enclosing scope so
-        // compensation side-effects are visible after the walk. The handler ran in
-        // an isolated child scope seeded with the compensable activity's snapshot;
-        // its updated variables must be merged into the parent before the next
-        // handler is spawned so later handlers also observe the change.
-        var parentVariablesId = scopeId.HasValue
-            ? (_state.GetEntriesInScope(scopeId.Value)
-                   .Where(e => !e.IsCompensationHandler)
-                   .Select(e => (Guid?)e.VariablesId)
-                   .FirstOrDefault()
-               ?? _state.GetEntry(scopeId.Value).VariablesId)
-            : _state.GetRootVariablesId();
-        var handlerVariables = _state.GetVariableState(handlerEntry.VariablesId).Variables;
-        Emit(new VariablesMerged(parentVariablesId, handlerVariables));
+        // Propagate the handler's own writes up to the enclosing scope so compensation side
+        // effects are visible after the walk, and to later handlers before the next one spawns.
+        // Only keys the handler changed: a script handler returns its whole context, so a key it
+        // merely read (from the snapshot or the parent) must not overwrite the parent.
+        var parentVariablesId = CompensationWalkVariablesId(scopeId);
+        var handlerScope = _state.GetVariableState(handlerEntry.VariablesId);
+        var seen = handlerScope.ParentVariablesId is Guid seenId
+            ? (IDictionary<string, object?>)_state.GetMergedVariables(seenId)
+            : new Dictionary<string, object?>();
+        var changed = new ExpandoObject();
+        var changedDict = (IDictionary<string, object?>)changed;
+        foreach (var (key, value) in (IDictionary<string, object?>)handlerScope.Variables)
+            if (!seen.TryGetValue(key, out var before) || !Equals(before, value))
+                changedDict[key] = value;
+        if (changedDict.Count > 0)
+            Emit(new VariablesMerged(parentVariablesId, changed));
 
         // Build the remaining ordered snapshot list from current log state
         var remainingSnapshots = _state.CompensationLog
@@ -1303,9 +1356,60 @@ public class WorkflowExecution
         // If the walk completed (no more handlers), the thrower was completed inside AdvanceCompensationWalk.
         // Return its instance ID so the caller can compute transitions for it.
         if (_state.GetCompensationWalk(scopeId) is null)
-            return walk.ThrowerActivityInstanceId;
+            return (walk.ThrowerActivityInstanceId, []);
 
-        return null;
+        return (null, []);
+    }
+
+    /// <summary>
+    /// The variable scope a compensation walk runs in: the root scope, or the execution scope a
+    /// sub-process host opened for its children (the host entry itself carries its parent's).
+    /// </summary>
+    private Guid CompensationWalkVariablesId(Guid? scopeId)
+    {
+        if (scopeId is not Guid hostId) return _state.GetRootVariablesId();
+        if (_state.ScopeHostExecutionScopes.TryGetValue(hostId, out var ownScopeId)
+            && _state.VariableStates.Any(s => s.Id == ownScopeId))
+            return ownScopeId;
+        return _state.GetEntriesInScope(hostId)
+                   .Where(e => !e.IsCompensationHandler)
+                   .Select(e => (Guid?)e.VariablesId)
+                   .FirstOrDefault()
+               ?? _state.GetEntry(hostId).VariablesId;
+    }
+
+    /// <summary>
+    /// Records the completion-time snapshot of an activity with a compensation boundary. A
+    /// multi-instance iteration is compensated on its own (BPMN §10.6), so its snapshot belongs
+    /// to the scope that holds the multi-instance host, where a throw finds it (#841).
+    /// </summary>
+    private void RecordCompensationSnapshotIfCompensable(ActivityInstanceEntry entry, ExpandoObject variables)
+    {
+        if (entry.IsCompensationHandler) return;
+        var scopeDef = _definition.FindScopeForActivity(entry.ActivityId);
+        if (scopeDef?.FindCompensationBoundary(entry.ActivityId) is null) return;
+        // A multi-instance host's iterations carry the snapshots, not the host.
+        if (entry.MultiInstanceIndex is null && entry.ActivityType == nameof(MultiInstanceActivity)) return;
+        var scopeId = entry.MultiInstanceIndex is not null && entry.ScopeId is Guid hostId
+            ? _state.GetEntry(hostId).ScopeId
+            : entry.ScopeId;
+        Emit(new CompensableActivitySnapshotRecorded(
+            entry.ActivityInstanceId, entry.ActivityId, DeepCopyExpandoObject(variables), scopeId));
+    }
+
+    /// <summary>
+    /// The scope a compensation thrower compensates: its own, or — thrown from an event
+    /// sub-process — the scope that encloses the event sub-process, whose completed activities the
+    /// handler exists to undo (BPMN 2.0 §10.5.6). Null = root scope (#1134).
+    /// </summary>
+    private Guid? CompensationScopeOf(ActivityInstanceEntry throwerEntry)
+    {
+        var scopeId = throwerEntry.ScopeId;
+        while (scopeId is Guid hostId
+               && _state.GetEntry(hostId) is var host
+               && _definition.GetActivityAcrossScopes(host.ActivityId) is EventSubProcess)
+            scopeId = host.ScopeId;
+        return scopeId;
     }
 
     /// <summary>Gets the IWorkflowDefinition for a scope instance (null = root scope).</summary>
@@ -1325,6 +1429,39 @@ public class WorkflowExecution
             json, new Newtonsoft.Json.Converters.ExpandoObjectConverter())!;
     }
 
+    /// <summary>The error code of an error end event that names no error: only catch-all handlers match it.</summary>
+    internal const string UnnamedErrorCode = "error";
+
+    /// <summary>
+    /// A terminate end event ends its scope (#843): every other active entry of the scope is
+    /// cancelled with its nested scopes and listeners. The root scope then completes through the
+    /// event's own <see cref="CompleteWorkflowCommand"/>; a sub-process completes once its scope
+    /// is empty, as after a plain end event.
+    /// </summary>
+    // Scopes a terminate end event ended (null = the process): a sibling that completed earlier in
+    // the same pass must not spawn its successor after the terminate. Not state.
+    private readonly HashSet<Guid?> _terminatedScopes = [];
+
+    private List<IInfrastructureEffect> TerminateScope(Guid terminatorInstanceId)
+    {
+        var effects = new List<IInfrastructureEffect>();
+        if (_state.FindEntry(terminatorInstanceId) is not { } terminator)
+            return effects;
+
+        _terminatedScopes.Add(terminator.ScopeId);
+        var reason = $"Terminated by end event '{terminator.ActivityId}'";
+        foreach (var sibling in _state.GetActiveActivities()
+            .Where(e => e.ScopeId == terminator.ScopeId && e.ActivityInstanceId != terminatorInstanceId)
+            .ToList())
+        {
+            if (_state.HasActiveChildrenInScope(sibling.ActivityInstanceId))
+                effects.AddRange(CancelScopeChildren(sibling.ActivityInstanceId, reason));
+            Emit(new ActivityCancelled(sibling.ActivityInstanceId, reason));
+            effects.AddRange(BuildCancelledEntryCleanupEffects(sibling));
+        }
+        return effects;
+    }
+
     private IReadOnlyList<IInfrastructureEffect> ProcessThrowEscalation(
         ThrowEscalationCommand command, Guid activityInstanceId)
     {
@@ -1336,10 +1473,15 @@ public class WorkflowExecution
         var boundaryHandler = _definition.FindBoundaryEscalationHandler(
             entry.ActivityId, command.EscalationCode);
 
+        var espEffects = new List<IInfrastructureEffect>();
+        if (TryActivateEscalationEventSubProcess(entry, command.EscalationCode,
+                _state.GetMergedVariables(entry.VariablesId), boundaryHandler?.Scope, espEffects) is not null)
+            return espEffects;
+
         if (boundaryHandler is not null)
         {
             var (boundaryEvent, _, attachedToActivityId) = boundaryHandler.Value;
-            var attachedEntry = _state.GetFirstActive(attachedToActivityId);
+            var attachedEntry = FindBoundaryHost(entry, attachedToActivityId);
             if (attachedEntry is null)
                 return [];
 
@@ -1567,7 +1709,7 @@ public class WorkflowExecution
         EvaluateActivationConditionCommand cmd, Guid activityInstanceId)
     {
         var entry = _state.GetActiveEntry(activityInstanceId);
-        var tokenCount = (_state.GetComplexGatewayJoinState(entry.ActivityId)?.WaitingTokenCount ?? 0) + 1;
+        var tokenCount = (_state.GetComplexGatewayJoinState(entry.ActivityId, entry.ScopeId)?.WaitingTokenCount ?? 0) + 1;
         var effect = new PublishDomainEventEffect(new EvaluateActivationConditionEvent(
             _state.Id,
             _definition.WorkflowId,
@@ -1580,7 +1722,7 @@ public class WorkflowExecution
 
         // Count the token last: if anything above throws, the caller fails the activity and the
         // failed token must not be on the join state.
-        CreateOrIncrementComplexGatewayJoinToken(entry.ActivityId, activityInstanceId, cmd.Condition, _state.Id);
+        CreateOrIncrementComplexGatewayJoinToken(entry, cmd.Condition);
         return effect;
     }
 
@@ -1623,6 +1765,12 @@ public class WorkflowExecution
     /// </summary>
     public bool IsTimerFireStale(string timerActivityId, Guid hostActivityInstanceId)
     {
+        // A reminder armed for a timer a migration renamed fires under the old id; one a
+        // migration removed has no element any more (#1069).
+        timerActivityId = CurrentActivityId(timerActivityId);
+        if (IsUnknownActivity(timerActivityId))
+            return true;
+
         var espMatch = _definition.FindEventSubProcessByStartEvent(timerActivityId);
         if (espMatch is not null && espMatch.Value.EventSubProcess.Activities
                 .OfType<TimerStartEvent>()
@@ -1631,6 +1779,10 @@ public class WorkflowExecution
             // ESP timer: root-scope guard is _state.IsCompleted; SubProcess-scoped guard
             // is the container entry being missing or completed (mirrors
             // TryActivateTimerEventSubProcess).
+            // A spent timer is stale too: a bounded cycle past its last repetition (#1136) or a
+            // non-interrupting one-shot that already fired (#1137).
+            if (IsSpentTimer(hostActivityInstanceId, timerActivityId))
+                return true;
             if (hostActivityInstanceId == _state.Id)
                 return _state.IsCompleted;
             var containerEntry = _state.FindEntry(hostActivityInstanceId);
@@ -1639,14 +1791,58 @@ public class WorkflowExecution
 
         // Regular timer (intermediate catch, boundary, multiple-event boundary,
         // multiple-intermediate-catch): host entry must be present and not completed
-        // (mirrors HandleTimerFired's :1262-1265 stale guard).
+        // (mirrors HandleTimerFired's stale guard), and the timer not spent for it.
         var entry = _state.FindEntry(hostActivityInstanceId);
-        return entry is null || entry.IsCompleted;
+        return entry is null || entry.IsCompleted || IsIterationAsBoundaryHost(timerActivityId, entry)
+            || IsSpentTimer(hostActivityInstanceId, timerActivityId);
     }
 
-    public IReadOnlyList<IInfrastructureEffect> HandleTimerFired(
-        string timerActivityId, Guid hostActivityInstanceId)
+    private bool IsSpentTimer(Guid hostId, string timerActivityId)
+        => _state.FindTimerTracking(hostId, timerActivityId) is { } tracked && tracked.IsSpent();
+
+    /// <summary>
+    /// At-least-once ticks (#1137): <see cref="Fleans.Domain.Events.TimerCycleUpdated"/> records each fire of a
+    /// non-interrupting timer for its host. Returns null when the tick is due; otherwise the
+    /// effects of ignoring it — none for a spent timer or a tick older than the last fired one,
+    /// and for a repeat of the last fired repetition the re-arm of the next one, since the callback
+    /// grain re-arms only from the reply it may have lost. An older tick (a leftover reminder)
+    /// re-arms nothing: that would push back the repetition already scheduled.
+    /// </summary>
+    private IReadOnlyList<IInfrastructureEffect>? IgnoredTickEffects(
+        Guid hostId, string timerActivityId, DateTimeOffset? dueAt)
     {
+        if (_state.FindTimerTracking(hostId, timerActivityId) is not { } fired)
+            return null;
+        if (fired.IsSpent())
+            return [];
+        if (dueAt is null || fired.FiredDueAt is not { } firedDueAt || dueAt > firedDueAt)
+            return null;
+        if (dueAt < firedDueAt)
+            return [];
+        return [new RegisterTimerEffect(_state.Id, hostId, timerActivityId, fired.ToTimerDefinition().GetDueTime())];
+    }
+
+    /// <summary>
+    /// A boundary belongs to the multi-instance host; an iteration shares the host's activity id but
+    /// never hosts the boundary, so a boundary trigger keyed by an iteration is stale (#842).
+    /// </summary>
+    private bool IsIterationAsBoundaryHost(string boundaryActivityId, ActivityInstanceEntry hostEntry)
+        => hostEntry.MultiInstanceIndex is not null
+            && _definition.GetActivityAcrossScopes(boundaryActivityId)
+                is BoundaryTimerEvent or MultipleBoundaryEvent or MessageBoundaryEvent
+                or SignalBoundaryEvent or ConditionalBoundaryEvent;
+
+    /// <param name="dueAt">
+    /// When the delivered tick fell due (the reminder registration's first tick). A tick of a
+    /// repetition that already fired is ignored (#1137); null skips that check.
+    /// </param>
+    public IReadOnlyList<IInfrastructureEffect> HandleTimerFired(
+        string timerActivityId, Guid hostActivityInstanceId, DateTimeOffset? dueAt = null)
+    {
+        timerActivityId = CurrentActivityId(timerActivityId);
+        if (IsUnknownActivity(timerActivityId))
+            return [];
+
         // Event sub-process timer path: the timer's "host" is either a SubProcess
         // scope container entry or the workflow instance id (_state.Id) for root-
         // scope event sub-processes. Detect via definition lookup and dispatch
@@ -1659,13 +1855,17 @@ public class WorkflowExecution
             return TryActivateTimerEventSubProcess(
                 espMatch.Value.EventSubProcess,
                 espMatch.Value.EnclosingScope,
-                hostActivityInstanceId);
+                hostActivityInstanceId,
+                dueAt);
         }
 
         // Stale guard: if entry is no longer active, ignore
         var entry = _state.FindEntry(hostActivityInstanceId);
-        if (entry is null || entry.IsCompleted)
+        if (entry is null || entry.IsCompleted || IsIterationAsBoundaryHost(timerActivityId, entry))
             return [];
+
+        if (IgnoredTickEffects(hostActivityInstanceId, timerActivityId, dueAt) is { } ignored)
+            return ignored;
 
         // Look up the activity type in the definition
         var activity = _definition.GetActivityAcrossScopes(timerActivityId);
@@ -1681,17 +1881,27 @@ public class WorkflowExecution
                 boundaryTimer.IsInterrupting, entry, new ExpandoObject(),
                 skipTimerActivityId: boundaryTimer.ActivityId,
                 skipMessageName: null,
-                skipSignalName: null);
+                skipSignalName: null,
+                timerDueAt: dueAt);
         }
 
         if (activity is MultipleBoundaryEvent multiBoundaryTimer)
         {
-            return HandleBoundaryEventFired(
+            var multiEffects = HandleBoundaryEventFired(
                 multiBoundaryTimer, multiBoundaryTimer.AttachedToActivityId,
                 multiBoundaryTimer.IsInterrupting, entry, new ExpandoObject(),
                 skipTimerActivityId: multiBoundaryTimer.ActivityId,
                 skipMessageName: null,
                 skipSignalName: null);
+            // Its timer is not re-armed (a cycle included): once fired it is spent for the host (#1137).
+            if (!multiBoundaryTimer.IsInterrupting
+                && multiBoundaryTimer.Definitions.OfType<TimerEventDef>().FirstOrDefault() is { } timerDef)
+                Emit(new TimerCycleUpdated(entry.ActivityInstanceId, multiBoundaryTimer.ActivityId,
+                    timerDef.TimerDefinition.Type == TimerType.Cycle
+                        ? timerDef.TimerDefinition.ToExhaustedCycle()
+                        : timerDef.TimerDefinition,
+                    dueAt));
+            return multiEffects;
         }
 
         // Multiple intermediate catch timer: cancel siblings, then complete
@@ -1713,6 +1923,10 @@ public class WorkflowExecution
     public IReadOnlyList<IInfrastructureEffect> HandleMessageDelivery(
         string activityId, Guid hostActivityInstanceId, ExpandoObject variables)
     {
+        activityId = CurrentActivityId(activityId);
+        if (IsUnknownActivity(activityId))
+            return [];
+
         // Event sub-process message path: the delivered message targets a
         // MessageStartEvent inside an EventSubProcess. Route before the
         // stale-entry guard (the root-scope host id has no matching entry).
@@ -1741,24 +1955,30 @@ public class WorkflowExecution
             // For message boundaries, the fired message's subscription was already removed
             // by DeliverMessage. Skip it in unsubscribe to avoid deadlocks.
             var firedMessageDef = _definition.GetMessageDefinition(boundaryMessage.MessageDefinitionId);
-            return HandleBoundaryEventFired(
+            // Resolved before anything is emitted: a key that fails to resolve leaves no half-applied fire.
+            var rearm = BuildBoundaryResubscribeEffects(boundaryMessage, entry, messages: true);
+            return [.. HandleBoundaryEventFired(
                 boundaryMessage, boundaryMessage.AttachedToActivityId,
                 boundaryMessage.IsInterrupting, entry, variables,
                 skipTimerActivityId: null,
                 skipMessageName: firedMessageDef.Name,
-                skipSignalName: null);
+                skipSignalName: null),
+                .. rearm];
         }
 
         if (activity is MultipleBoundaryEvent multiBoundaryMsg)
         {
             // Message subscription was already removed by the correlation grain.
             // HandleBoundaryEventFired + boundary unsubscribe will clean up remaining watchers.
-            return HandleBoundaryEventFired(
+            // Resolved before anything is emitted: a key that fails to resolve leaves no half-applied fire.
+            var rearm = BuildBoundaryResubscribeEffects(multiBoundaryMsg, entry, messages: true);
+            return [.. HandleBoundaryEventFired(
                 multiBoundaryMsg, multiBoundaryMsg.AttachedToActivityId,
                 multiBoundaryMsg.IsInterrupting, entry, variables,
                 skipTimerActivityId: null,
                 skipMessageName: null,
-                skipSignalName: null);
+                skipSignalName: null),
+                .. rearm];
         }
 
         // Multiple intermediate catch message: cancel siblings, then complete.
@@ -1784,6 +2004,10 @@ public class WorkflowExecution
     public IReadOnlyList<IInfrastructureEffect> HandleSignalDelivery(
         string activityId, Guid hostActivityInstanceId)
     {
+        activityId = CurrentActivityId(activityId);
+        if (IsUnknownActivity(activityId))
+            return [];
+
         // Event sub-process signal path: the delivered signal targets a
         // SignalStartEvent inside an EventSubProcess. Route before the
         // stale-entry guard (the root-scope host id has no matching entry).
@@ -1811,23 +2035,27 @@ public class WorkflowExecution
             // For signal boundaries, the fired signal's subscription was already removed.
             // Skip it in unsubscribe to avoid deadlocks.
             var firedSignalDef = _definition.GetSignalDefinition(boundarySignal.SignalDefinitionId);
-            return HandleBoundaryEventFired(
+            var rearm = BuildBoundaryResubscribeEffects(boundarySignal, entry, messages: false);
+            return [.. HandleBoundaryEventFired(
                 boundarySignal, boundarySignal.AttachedToActivityId,
                 boundarySignal.IsInterrupting, entry, new ExpandoObject(),
                 skipTimerActivityId: null,
                 skipMessageName: null,
-                skipSignalName: firedSignalDef.Name);
+                skipSignalName: firedSignalDef.Name),
+                .. rearm];
         }
 
         if (activity is MultipleBoundaryEvent multiBoundarySignal)
         {
             // Signal subscription was already removed by the signal correlation grain.
-            return HandleBoundaryEventFired(
+            var rearm = BuildBoundaryResubscribeEffects(multiBoundarySignal, entry, messages: false);
+            return [.. HandleBoundaryEventFired(
                 multiBoundarySignal, multiBoundarySignal.AttachedToActivityId,
                 multiBoundarySignal.IsInterrupting, entry, new ExpandoObject(),
                 skipTimerActivityId: null,
                 skipMessageName: null,
-                skipSignalName: null);
+                skipSignalName: null),
+                .. rearm];
         }
 
         // Multiple intermediate catch signal: cancel siblings, then complete
@@ -1928,6 +2156,10 @@ public class WorkflowExecution
 
             foreach (var entry in _state.GetActiveActivities().ToList())
             {
+                // A host failed earlier in this pass may have ended others on the list: a failed
+                // multi-instance iteration cancels its siblings and fails their host (#1144).
+                if (!_state.HasActiveEntry(entry.ActivityInstanceId)) continue;
+
                 var scopeDefinition = _definition.GetScopeForActivity(entry.ActivityId);
                 var activity = scopeDefinition.GetActivity(entry.ActivityId);
 
@@ -1957,15 +2189,32 @@ public class WorkflowExecution
                 if (isMultiInstanceHost)
                 {
                     var mi = (MultiInstanceActivity)activity;
-                    var miResult = _multiInstance.TryComplete(entry, mi, scopeEntries);
-                    if (miResult.HostCompleted)
+                    var miResult = _multiInstance.TryComplete(entry, mi, scopeEntries,
+                        deferSequentialSpawn: mi.IsSequential && mi.CompletionCondition is not null);
+                    if (miResult.AwaitingCompletionCondition)
+                    {
+                        // The condition's result decides between completing the host and the next
+                        // iteration (ContinueSequentialMultiInstance).
+                        var completedCount = scopeEntries.Count(e => e.IsCompleted);
+                        allEffects.Add(new PublishDomainEventEffect(new EvaluateCompletionConditionEvent(
+                            _state.Id,
+                            _definition.WorkflowId,
+                            _definition.ProcessDefinitionId,
+                            entry.ActivityInstanceId,
+                            mi.ActivityId,
+                            mi.CompletionCondition!,
+                            entry.MultiInstanceTotal ?? 0,
+                            0,
+                            completedCount)));
+                    }
+                    else if (miResult.HostCompleted)
                     {
                         var boundaryEffects = BuildBoundaryUnsubscribeEffects(miResult.HostActivityId!, entry);
                         allEffects.AddRange(boundaryEffects);
                         allCompletedHostIds.Add(entry.ActivityInstanceId);
                         anyCompleted = true;
                     }
-                    else if (mi.CompletionCondition is not null)
+                    else if (mi.CompletionCondition is not null && !mi.IsSequential)
                     {
                         // Re-query scope after any sequential spawn to get current counts
                         var freshScope = _state.GetEntriesInScope(entry.ActivityInstanceId);
@@ -2001,45 +2250,59 @@ public class WorkflowExecution
                         && HostRoutesTokenAfterCompletion(e)))
                     continue;
 
-                // If any scope child has an error (and wasn't handled by a boundary),
-                // a regular SubProcess should NOT auto-complete — its boundary error
-                // events catch the failure and route execution. EventSubProcesses have
-                // no boundary events, so an unhandled handler failure must still close
-                // the scope (the failure stays visible on the failed child entry); the
-                // ESP host will be marked completed below so the workflow can terminate.
-                if (isSubProcess && scopeEntries.Any(e => e.ErrorCode is not null)) continue;
+                // Message ESP listeners in a sub-process are keyed on its own scope.
+                var ownScopeForKeys = _state.ScopeHostExecutionScopes.TryGetValue(entry.ActivityInstanceId, out var keyScopeId)
+                    ? keyScopeId
+                    : entry.VariablesId;
 
+                // A failed child whose error an error event sub-process of this scope caught is
+                // handled: the handler's end closes the scope like any other path (#1123). So is
+                // one a boundary event inside the scope caught, and one that left another branch
+                // to reach an end of the scope — the sub-process completes, as the process does
+                // at the root (TryDeferredWorkflowCompletion). EventSubProcesses have no boundary
+                // events, so an unhandled handler failure still closes the scope (the failure
+                // stays visible on the failed child entry).
+                // The latest failure is the one that left the scope: an error end event on the path
+                // of a caught failure rethrows under its own code.
+                if (isSubProcess
+                    && scopeEntries.Where(e => e.ErrorCode is not null)
+                        .OrderBy(e => e.CompletedAt ?? DateTimeOffset.MinValue)
+                        .LastOrDefault() is { } failedChild
+                    && !scopeEntries.Any(IsErrorEventSubProcessEntry))
+                {
+                    // A Transaction ends in Hazard and fails from there (ActivatePendingHazardBoundaries).
+                    if (activity is Transaction) continue;
+
+                    // Nothing caught the failure and no token is left: it is the sub-process's
+                    // own failure now, and travels on from the host like any other (#1144).
+                    if (!scopeEntries.Any(e => e.ErrorCode is null && !e.IsCancelled && EndsTokenOfItsScope(e)))
+                    {
+                        allEffects.AddRange(FailActivity(entry.ActivityId, entry.ActivityInstanceId,
+                            new CustomTaskFailedActivityException(
+                                failedChild.ErrorCode!, failedChild.ErrorState?.Message ?? string.Empty)));
+                        // The scope is over: nothing armed on it or in it may fire any more.
+                        if (!isMultiInstanceIteration)
+                            allEffects.AddRange(BuildBoundaryUnsubscribeEffects(entry.ActivityId, entry));
+                        allEffects.AddRange(BuildEventSubProcessPeerUnregisterEffects(
+                            (IWorkflowDefinition)(SubProcess)activity, entry.ActivityInstanceId,
+                            scopeVariablesId: ownScopeForKeys,
+                            skipStartEventActivityId: null));
+                        anyCompleted = true;
+                        continue;
+                    }
+                }
+
+                ExpandoObject? compensationSnapshot = null;
                 if (isSubProcess)
                 {
-                    // SubProcess: merge the host's OWN execution-scope into the
-                    // parent before completing. A nested EventSubProcess may have
-                    // emitted a sibling handler scope with the same ParentVariablesId
-                    // (issue #284), so we cannot assume Count <= 1 here. Resolve the
-                    // host's own scope by ownership lookup; fall back to topology if
-                    // the lookup is empty (e.g., replay before the fix shipped).
-                    // The host's own scope is a child of its input scope when it has input mappings.
-                    var allChildScopes = _state.VariableStates
-                        .Where(vs => vs.ParentVariablesId == entry.ExecutionVariablesId)
-                        .ToList();
-
-                    WorkflowVariablesState? ownExecutionScope = null;
-                    if (_state.ScopeHostExecutionScopes.TryGetValue(entry.ActivityInstanceId, out var ownId))
-                    {
-                        ownExecutionScope = allChildScopes.FirstOrDefault(s => s.Id == ownId);
-                    }
-                    if (ownExecutionScope is null)
-                    {
-                        ownExecutionScope = DeriveOwnExecutionScopeFallback(entry, allChildScopes);
-                    }
-
-                    if (ownExecutionScope is null && allChildScopes.Count > 0)
-                    {
-                        throw new InvalidOperationException(
-                            $"Cannot identify own execution scope for SubProcess host {entry.ActivityId} " +
-                            $"(instance {entry.ActivityInstanceId}); candidates: " +
-                            $"[{string.Join(", ", allChildScopes.Select(c => c.Id))}]. " +
-                            "ScopeHostExecutionScopes lookup missed and fallback could not disambiguate.");
-                    }
+                    // SubProcess: merge the host's OWN execution scope into the parent
+                    // before completing. Ownership is recorded when the scope opens
+                    // (ScopeHostExecutionScopeOpened); other scopes that share its parent
+                    // (branch clones, iteration scopes, other hosts' scopes) are not ours.
+                    WorkflowVariablesState? ownExecutionScope =
+                        _state.ScopeHostExecutionScopes.TryGetValue(entry.ActivityInstanceId, out var ownId)
+                            ? _state.VariableStates.FirstOrDefault(s => s.Id == ownId)
+                            : null;
 
                     // With output mappings only their values reach the parent scope.
                     var mappedActivity = FindMappedActivity(entry);
@@ -2059,23 +2322,19 @@ public class WorkflowExecution
                         Emit(new VariablesMerged(entry.VariablesId, mappedOutputs));
                     }
 
+                    compensationSnapshot = mappedOutputs;
                     if (ownExecutionScope is not null)
                     {
                         if (mappedOutputs is null)
-                            Emit(new VariablesMerged(entry.VariablesId, mappedActivity is null
+                        {
+                            compensationSnapshot = mappedActivity is null
                                 ? ownExecutionScope.Variables
-                                : WithoutLocalInputs(mappedActivity, ownExecutionScope.Variables)));
+                                : WithoutLocalInputs(mappedActivity, ownExecutionScope.Variables);
+                            Emit(new VariablesMerged(entry.VariablesId, compensationSnapshot));
+                        }
                         // Defer scope removal: nested subprocess transitions (resolved after
                         // this method returns) may still reference the child scope.
                         allOrphanedScopeIds.Add(ownExecutionScope.Id);
-                    }
-
-                    // Any other child scopes are sibling EventSubProcess handler scopes —
-                    // discard them (mirrors the EventSubProcess branch below).
-                    foreach (var orphan in allChildScopes)
-                    {
-                        if (ownExecutionScope is not null && orphan.Id == ownExecutionScope.Id) continue;
-                        allOrphanedScopeIds.Add(orphan.Id);
                     }
 
                     // The input scope goes with the own scope it parents.
@@ -2084,15 +2343,10 @@ public class WorkflowExecution
                 }
                 else if (isEventSubProcess)
                 {
-                    // EventSubProcess: discard child variable scope(s), no merge back.
-                    // Note: MultiInstance hosts have already `continue`d above (line ~637),
-                    // so they never reach this branch and continue to use their dedicated
-                    // _multiInstance.TryComplete merge path.
-                    var childScopes = _state.VariableStates
-                        .Where(vs => vs.ParentVariablesId == entry.VariablesId)
-                        .ToList();
-                    foreach (var childScope in childScopes)
-                        allOrphanedScopeIds.Add(childScope.Id);
+                    // EventSubProcess: discard the handler scope it owns, no merge back.
+                    // Other scopes under the same parent belong to live siblings (#840).
+                    if (_state.ScopeHostExecutionScopes.TryGetValue(entry.ActivityInstanceId, out var handlerScopeId))
+                        allOrphanedScopeIds.Add(handlerScopeId);
                 }
 
                 // Record Completed outcome for Transaction Sub-Process hosts unless the cancel or
@@ -2101,6 +2355,11 @@ public class WorkflowExecution
                     && (!_state.TransactionOutcomes.TryGetValue(entry.ActivityInstanceId, out var priorOutcome)
                         || priorOutcome.Outcome == TransactionOutcome.Completed))
                     SetTransactionOutcomeCompleted(entry.ActivityInstanceId);
+
+                // A completed sub-process with a compensation boundary is compensable as a
+                // whole (BPMN §10.6): its snapshot is what reached the parent scope (#1124).
+                if (isSubProcess)
+                    RecordCompensationSnapshotIfCompensable(entry, compensationSnapshot ?? new ExpandoObject());
 
                 // All scope children are done — complete the sub-process host.
                 // Variables arg is empty because the merge already happened above.
@@ -2123,7 +2382,7 @@ public class WorkflowExecution
                     var subDef = (IWorkflowDefinition)(SubProcess)activity;
                     allEffects.AddRange(BuildEventSubProcessPeerUnregisterEffects(
                         subDef, entry.ActivityInstanceId,
-                        scopeVariablesId: entry.VariablesId,
+                        scopeVariablesId: ownScopeForKeys,
                         skipStartEventActivityId: null));
                 }
 
@@ -2162,6 +2421,10 @@ public class WorkflowExecution
         return (allEffects.AsReadOnly(), allCompletedHostIds.AsReadOnly(), allOrphanedScopeIds.AsReadOnly());
     }
 
+    private bool IsErrorEventSubProcessEntry(ActivityInstanceEntry entry)
+        => _definition.GetActivityAcrossScopes(entry.ActivityId) is EventSubProcess esp
+            && esp.Activities.OfType<ErrorStartEvent>().Any();
+
     /// <summary>
     /// True when a just-completed scope host still routes a token inside its enclosing scope:
     /// either along an outgoing sequence flow, or — for a Cancelled Transaction — through its
@@ -2179,33 +2442,41 @@ public class WorkflowExecution
                 .Any(b => b.AttachedToActivityId == hostEntry.ActivityId);
     }
 
-    /// <summary>
-    /// Topology-based deterministic fallback used when
-    /// <see cref="WorkflowInstanceState.ScopeHostExecutionScopes"/> does not
-    /// resolve a SubProcess host's own execution scope (e.g. replay over an
-    /// event log produced before issue #284's fix shipped). Walks the entries
-    /// in the host's child container, skipping any whose definition is an
-    /// <see cref="EventSubProcess"/>, and returns the first candidate scope
-    /// that matches a non-ESP child entry's <c>VariablesId</c>.
-    /// </summary>
-    private WorkflowVariablesState? DeriveOwnExecutionScopeFallback(
-        ActivityInstanceEntry hostEntry,
-        IReadOnlyList<WorkflowVariablesState> candidates)
-    {
-        if (candidates.Count == 0) return null;
-        if (candidates.Count == 1) return candidates[0];
+    // --- User Task Handling ---
 
-        foreach (var e in _state.GetEntriesInScope(hostEntry.ActivityInstanceId))
-        {
-            var act = _definition.GetActivityAcrossScopes(e.ActivityId);
-            if (act is EventSubProcess) continue;
-            var hit = candidates.FirstOrDefault(c => c.Id == e.VariablesId);
-            if (hit is not null) return hit;
-        }
-        return null;
+    /// <summary>
+    /// Claims a custom task for one dispatch (#818), so that of two dispatcher activations running
+    /// the same delivery only one hands it to a worker. <paramref name="lease"/> is how long the
+    /// claim holds unless claimed again by the same dispatch; <c>null</c> holds it until the
+    /// activity is settled (a deferred task). A claim by the same dispatch renews it, journaling a
+    /// new lease only once less than half of the current one is left.
+    /// </summary>
+    public CustomTaskClaimResult ClaimCustomTask(Guid activityInstanceId, Guid dispatchId, TimeSpan? lease)
+    {
+        var entry = _state.FindEntry(activityInstanceId);
+        if (entry is null || entry.IsCompleted)
+            return CustomTaskClaimResult.Finished;
+
+        var now = DateTimeOffset.UtcNow;
+        if (entry.IsCustomTaskClaimedByOther(dispatchId, now))
+            return entry.CustomTaskClaimUntil is null ? CustomTaskClaimResult.Deferred : CustomTaskClaimResult.Held;
+
+        // A renewal while more than half of the lease is left changes nothing worth a journal
+        // event: the holder renews well before the rest runs out.
+        if (entry.CustomTaskClaimId == dispatchId && lease is { } renewal
+            && entry.CustomTaskClaimUntil is { } until && until - now > renewal / 2)
+            return CustomTaskClaimResult.Granted;
+
+        Emit(new CustomTaskClaimed(activityInstanceId, dispatchId, now + lease));
+        return CustomTaskClaimResult.Granted;
     }
 
-    // --- User Task Handling ---
+    /// <summary>Gives up a custom task's claim, so its redelivery need not wait for the lease. A no-op unless <paramref name="dispatchId"/> holds it.</summary>
+    public void ReleaseCustomTaskClaim(Guid activityInstanceId, Guid dispatchId)
+    {
+        if (_state.FindEntry(activityInstanceId) is { IsCompleted: false } entry && entry.CustomTaskClaimId == dispatchId)
+            Emit(new CustomTaskClaimReleased(activityInstanceId, dispatchId));
+    }
 
     public IReadOnlyList<IInfrastructureEffect> ClaimUserTask(
         Guid activityInstanceId, string userId, IReadOnlyList<string> userGroups)
@@ -2275,7 +2546,15 @@ public class WorkflowExecution
         if (_state.UserTasks.ContainsKey(activityInstanceId))
         {
             Emit(new UserTaskUnregistered(activityInstanceId));
-            return [new CompleteUserTaskPersistenceEffect(activityInstanceId)];
+            // Called after the entry's terminal event: the task record ends the way the entry did.
+            var entry = _state.FindEntry(activityInstanceId);
+            var finalState = entry switch
+            {
+                { IsCancelled: true } => UserTaskLifecycleState.Cancelled,
+                { ErrorCode: not null } => UserTaskLifecycleState.Failed,
+                _ => UserTaskLifecycleState.Completed,
+            };
+            return [new CompleteUserTaskPersistenceEffect(activityInstanceId, finalState)];
         }
         return [];
     }
@@ -2285,9 +2564,9 @@ public class WorkflowExecution
     public IReadOnlyList<IInfrastructureEffect> CompleteMultiInstanceEarly(
         string hostActivityId, Guid hostActivityInstanceId)
     {
-        var entry = _state.GetFirstActive(hostActivityId);
+        var entry = _state.FindEntry(hostActivityInstanceId);
         // Stale guard: host already completed (normal path or prior early-completion callback)
-        if (entry is null || entry.IsCompleted || entry.ActivityInstanceId != hostActivityInstanceId)
+        if (entry is null || entry.IsCompleted || entry.ActivityId != hostActivityId)
             return [];
 
         var effects = new List<IInfrastructureEffect>();
@@ -2295,33 +2574,47 @@ public class WorkflowExecution
         // Cancel remaining active child iterations
         effects.AddRange(CancelScopeChildren(hostActivityInstanceId));
 
-        // Aggregate outputs from completed iterations only, then clean up child scopes
-        var mi = (MultiInstanceActivity)_definition.GetActivity(hostActivityId);
-        var scopeEntries = _state.GetEntriesInScope(hostActivityInstanceId).ToList();
-        var completedEntries = scopeEntries.Where(e => e.IsCompleted).ToList();
-
-        if (mi.OutputDataItem is not null && mi.OutputCollection is not null)
-        {
-            var outputList = completedEntries
-                .OrderBy(e => e.MultiInstanceIndex!.Value)
-                .Select(e => _state.GetVariable(e.VariablesId, mi.OutputDataItem))
-                .ToList();
-            var outputVars = new ExpandoObject();
-            ((IDictionary<string, object?>)outputVars)[mi.OutputCollection] = outputList;
-            Emit(new VariablesMerged(entry.VariablesId, outputVars));
-        }
-
-        var allChildVarIds = scopeEntries
-            .Where(e => e.MultiInstanceIndex.HasValue)
-            .Select(e => e.VariablesId)
-            .ToList();
-        if (allChildVarIds.Count > 0)
-            Emit(new VariableScopesRemoved(allChildVarIds));
-
-        Emit(new ActivityCompleted(entry.ActivityInstanceId, entry.VariablesId, new ExpandoObject()));
+        var mi = (MultiInstanceActivity)_definition.GetActivityAcrossScopes(hostActivityId);
+        _multiInstance.CompleteHost(entry, mi, _state.GetEntriesInScope(hostActivityInstanceId).ToList());
 
         effects.AddRange(BuildBoundaryUnsubscribeEffects(hostActivityId, entry));
 
+        return effects;
+    }
+
+    /// <summary>
+    /// A sequential multi-instance activity's completion condition came out false: start the next
+    /// iteration (#1126). Only when the host still waits exactly where the evaluation saw it — no
+    /// iteration running and <paramref name="completedAtEvaluation"/> completed — so a repeated
+    /// result starts nothing twice.
+    /// </summary>
+    public void ContinueSequentialMultiInstance(Guid hostActivityInstanceId, int completedAtEvaluation)
+    {
+        var host = _state.FindEntry(hostActivityInstanceId);
+        if (host is null || host.IsCompleted || host.MultiInstanceTotal is not { } total)
+            return;
+        var iterations = _state.GetEntriesInScope(hostActivityInstanceId);
+        if (iterations.Any(e => !e.IsCompleted)) return;
+        var completed = iterations.Count(e => e.IsCompleted);
+        if (completed != completedAtEvaluation || completed >= total) return;
+
+        var mi = (MultiInstanceActivity)_definition.GetActivityAcrossScopes(host.ActivityId);
+        _multiInstance.SpawnNextSequentialIteration(host, mi, completed);
+    }
+
+    /// <summary>
+    /// Fails a multi-instance host whose completion condition cannot be evaluated (#849): its
+    /// running iterations are cancelled and the failure goes the usual way (boundary, event
+    /// sub-process, or the instance).
+    /// </summary>
+    public IReadOnlyList<IInfrastructureEffect> FailMultiInstanceHost(Guid hostActivityInstanceId, Exception exception)
+    {
+        var host = _state.FindEntry(hostActivityInstanceId);
+        if (host is null || host.IsCompleted)
+            return [];
+        var effects = CancelScopeChildren(hostActivityInstanceId,
+            "Multi-instance activity failed: its completion condition could not be evaluated");
+        effects.AddRange(FailActivity(host.ActivityId, hostActivityInstanceId, exception));
         return effects;
     }
 
@@ -2332,37 +2625,59 @@ public class WorkflowExecution
         Emit(new ConditionSequenceEvaluated(activityInstanceId, sequenceId, result));
     }
 
-    private void CreateOrIncrementComplexGatewayJoinToken(string gatewayActivityId, Guid activityInstanceId, string activationCondition, Guid workflowInstanceId)
+    private void CreateOrIncrementComplexGatewayJoinToken(ActivityInstanceEntry joinEntry, string activationCondition)
     {
-        var existing = _state.GetComplexGatewayJoinState(gatewayActivityId);
+        var existing = _state.GetComplexGatewayJoinState(joinEntry.ActivityId, joinEntry.ScopeId);
         if (existing is null)
-            Emit(new ComplexGatewayJoinStateCreated(gatewayActivityId, activityInstanceId, activationCondition, workflowInstanceId));
-        Emit(new ComplexGatewayJoinStateTokenIncremented(gatewayActivityId));
+            Emit(new ComplexGatewayJoinStateCreated(joinEntry.ActivityId, joinEntry.ActivityInstanceId,
+                activationCondition, _state.Id, joinEntry.ScopeId));
+        Emit(new ComplexGatewayJoinStateTokenIncremented(joinEntry.ActivityId, joinEntry.ScopeId));
     }
 
-    public void MarkComplexGatewayJoinFired(string gatewayActivityId)
+    /// <summary>The join state of the scope the join entry runs in (#839).</summary>
+    public ComplexGatewayJoinState? GetComplexGatewayJoinStateFor(Guid joinActivityInstanceId)
+        => _state.FindEntry(joinActivityInstanceId) is { } entry
+            ? _state.GetComplexGatewayJoinState(entry.ActivityId, entry.ScopeId)
+            : null;
+
+    /// <summary>
+    /// Fires the complex join of <paramref name="joinActivityInstanceId"/>'s scope and completes its
+    /// first entry. The state stays, marked fired, so the fork's remaining tokens are discarded as
+    /// late; it is removed once they have all arrived, so a later pass (a loop, a re-entered scope)
+    /// gets a fresh join (#839).
+    /// </summary>
+    public void FireComplexGatewayJoin(Guid joinActivityInstanceId)
     {
-        Emit(new ComplexGatewayJoinStateFired(gatewayActivityId));
+        var joinEntry = _state.GetEntry(joinActivityInstanceId);
+        var joinState = _state.GetComplexGatewayJoinState(joinEntry.ActivityId, joinEntry.ScopeId)
+            ?? throw new InvalidOperationException($"ComplexGatewayJoinState not found for gateway '{joinEntry.ActivityId}'");
+        var firstEntry = _state.GetEntry(joinState.FirstActivityInstanceId);
+        int? expected = firstEntry.TokenId is { } tokenId && _state.FindForkByToken(tokenId) is { } fork
+            ? fork.CreatedTokenIds.Count
+            : null;
+
+        Emit(new ComplexGatewayJoinStateFired(joinEntry.ActivityId, joinEntry.ScopeId, expected));
+        Emit(new ActivityCompleted(joinState.FirstActivityInstanceId, firstEntry.VariablesId, new ExpandoObject()));
+        RemoveComplexGatewayJoinIfDone(joinEntry.ActivityId, joinEntry.ScopeId);
     }
 
-    public void CompleteComplexGatewayJoin(string gatewayActivityId)
+    private void RemoveComplexGatewayJoinIfDone(string gatewayActivityId, Guid? scopeId)
     {
-        var joinState = _state.GetComplexGatewayJoinState(gatewayActivityId)
-            ?? throw new InvalidOperationException($"ComplexGatewayJoinState not found for gateway '{gatewayActivityId}'");
-        var entry = _state.GetEntry(joinState.FirstActivityInstanceId);
-        Emit(new ActivityCompleted(joinState.FirstActivityInstanceId, entry.VariablesId, new ExpandoObject()));
-        // Do NOT remove the join state here — keep it with HasFired=true so late-arriving
-        // tokens see it and skip. The state is cleaned up in bulk when the workflow completes
-        // (WorkflowCompleted → _state.Complete() → ComplexGatewayJoinStates.Clear()).
-        // Note: ComplexGatewayJoinStateRemoved event exists for per-item removal but is not
-        // emitted here by design — bulk Clear() on completion is sufficient.
+        if (_state.GetComplexGatewayJoinState(gatewayActivityId, scopeId) is { AllTokensArrived: true })
+            Emit(new ComplexGatewayJoinStateRemoved(gatewayActivityId, scopeId));
     }
 
-    public void CompleteConditionSequence(string activityId, string conditionSequenceId, bool result)
+    /// <summary>
+    /// Records one gateway condition's result on the gateway instance it was evaluated for — never
+    /// another live instance of the same gateway, e.g. a parallel multi-instance iteration's (#844).
+    /// </summary>
+    public void CompleteConditionSequence(
+        string activityId, Guid activityInstanceId, string conditionSequenceId, bool result)
     {
-        var entry = _state.GetFirstActive(activityId)
-            ?? throw new InvalidOperationException(
-                $"No active entry found for activity '{activityId}'.");
+        var entry = _state.FindEntry(activityInstanceId);
+        if (entry is null || entry.IsCompleted || entry.ActivityId != activityId)
+            throw new InvalidOperationException(
+                $"No active entry '{activityInstanceId}' found for activity '{activityId}'.");
 
         Emit(new ConditionSequenceEvaluated(entry.ActivityInstanceId, conditionSequenceId, result));
 
@@ -2411,7 +2726,8 @@ public class WorkflowExecution
 
     private bool EnsureDefaultFlowExists(string activityId, string gatewayType)
     {
-        var hasDefault = _definition.SequenceFlows
+        // The gateway's own scope: a gateway inside a sub-process has its flows there.
+        var hasDefault = _definition.GetScopeForActivity(activityId).SequenceFlows
             .OfType<DefaultSequenceFlow>()
             .Any(sf => sf.Source.ActivityId == activityId);
 
@@ -2424,15 +2740,28 @@ public class WorkflowExecution
 
     // --- Child Workflow Handling ---
 
+    /// <summary>
+    /// The live call-activity instance that started <paramref name="childInstanceId"/>. Iterations of
+    /// a multi-instance call activity share the activity id, so the child's id is the only key that
+    /// names one of them (#782). Null once that call activity has ended.
+    /// </summary>
+    private ActivityInstanceEntry? FindActiveCallActivityOfChild(Guid childInstanceId)
+        => _state.GetActiveActivities().FirstOrDefault(e => e.ChildWorkflowInstanceId == childInstanceId);
+
     public IReadOnlyList<IInfrastructureEffect> OnChildWorkflowCompleted(
-        string parentActivityId, ExpandoObject childVariables)
+        Guid childInstanceId, string parentActivityId, ExpandoObject childVariables)
     {
+        parentActivityId = CurrentActivityId(parentActivityId);
         // Stale guard: if the call activity is no longer active, ignore
-        var entry = _state.GetFirstActive(parentActivityId);
+        var entry = FindActiveCallActivityOfChild(childInstanceId);
         if (entry is null)
             return [];
 
-        var callActivity = _definition.GetActivityAcrossScopes(parentActivityId) as CallActivity
+        var activity = _definition.GetActivityAcrossScopes(entry.ActivityId);
+        // A multi-instance iteration resolves to its host's wrapper; the iteration runs the inner one.
+        if (activity is MultiInstanceActivity mi && entry.MultiInstanceIndex is not null)
+            activity = mi.InnerActivity;
+        var callActivity = activity as CallActivity
             ?? throw new InvalidOperationException(
                 $"Activity '{parentActivityId}' is not a CallActivity.");
 
@@ -2441,10 +2770,11 @@ public class WorkflowExecution
     }
 
     public IReadOnlyList<IInfrastructureEffect> OnChildWorkflowFailed(
-        string parentActivityId, Exception exception)
+        Guid childInstanceId, string parentActivityId, Exception exception)
     {
+        parentActivityId = CurrentActivityId(parentActivityId);
         // Stale guard: if the call activity is no longer active, ignore
-        var entry = _state.GetFirstActive(parentActivityId);
+        var entry = FindActiveCallActivityOfChild(childInstanceId);
         if (entry is null)
             return [];
 
@@ -2459,18 +2789,26 @@ public class WorkflowExecution
             string escalationCode,
             ExpandoObject variables)
     {
+        hostActivityId = CurrentActivityId(hostActivityId);
         // Find the host activity entry (CallActivity/SubProcess) in the parent
-        var hostEntry = _state.GetFirstActive(hostActivityId);
+        var hostEntry = FindActiveCallActivityOfChild(childWorkflowInstanceId);
         if (hostEntry is null)
             return ([], EscalationHandledResult.Unhandled);
 
         // Use the definition's escalation boundary walker
         var boundaryHandler = _definition.FindBoundaryEscalationHandler(hostActivityId, escalationCode);
 
+        // An escalation event sub-process inside the boundary's scope catches it first (#783).
+        // Interrupting, it cancels the call activity with the rest of its scope.
+        var espEffects = new List<IInfrastructureEffect>();
+        if (TryActivateEscalationEventSubProcess(hostEntry, escalationCode, variables,
+                boundaryHandler?.Scope, espEffects) is { } interrupting)
+            return (espEffects, interrupting ? EscalationHandledResult.Cancelled : EscalationHandledResult.Continue);
+
         if (boundaryHandler is not null)
         {
             var (boundaryEvent, scope, attachedToActivityId) = boundaryHandler.Value;
-            var attachedEntry = _state.GetFirstActive(attachedToActivityId);
+            var attachedEntry = FindBoundaryHost(hostEntry, attachedToActivityId);
 
             // If the attached activity is no longer active (already completed/cancelled),
             // the escalation boundary should not fire.
@@ -2503,6 +2841,52 @@ public class WorkflowExecution
         return ([], EscalationHandledResult.Unhandled);
     }
 
+    /// <summary>
+    /// Starts the escalation event sub-process that catches an escalation raised by
+    /// <paramref name="fromEntry"/>, unless a boundary found in <paramref name="boundaryScope"/>
+    /// is nearer: a boundary on a container is reached before the event sub-processes of the
+    /// scope around it, an event sub-process inside the container before the boundary (#783).
+    /// Returns whether the started event sub-process interrupts, or null when none was started.
+    /// </summary>
+    private bool? TryActivateEscalationEventSubProcess(
+        ActivityInstanceEntry fromEntry, string escalationCode, ExpandoObject escalationVariables,
+        IWorkflowDefinition? boundaryScope, List<IInfrastructureEffect> effects)
+    {
+        var match = _definition.FindEscalationEventSubProcessHandler(fromEntry.ActivityId, escalationCode);
+        if (match is null) return null;
+
+        var (eventSubProcess, enclosingScope) = match.Value;
+        if (boundaryScope is not null && ScopeDepth(enclosingScope) <= ScopeDepth(boundaryScope))
+            return null;
+
+        var enclosingScopeContainerId = FindEnclosingScopeContainerId(fromEntry, enclosingScope);
+        if (enclosingScopeContainerId is Guid containerId && _state.FindEntry(containerId) is not { IsCompleted: false })
+            return null;
+        var enclosingScopeVariablesId = ResolveEnclosingScopeVariablesId(enclosingScopeContainerId);
+        var startEvent = eventSubProcess.Activities.OfType<EscalationStartEvent>()
+            .First(s => s.EscalationCode == escalationCode || s.EscalationCode == null);
+
+        SpawnEventSubProcessHandler(
+            eventSubProcess, startEvent, nameof(EscalationStartEvent), enclosingScope,
+            enclosingScopeContainerId, enclosingScopeVariablesId,
+            // The escalation's variables reach the handler, as they reach an escalation boundary.
+            deliveredVariables: escalationVariables, effects,
+            cancelReason: $"Scope cancelled by escalation event sub-process '{eventSubProcess.ActivityId}'");
+        return eventSubProcess.IsInterrupting;
+    }
+
+    /// <summary>Nesting depth of a definition scope: 0 for the process, 1 for a top-level sub-process.</summary>
+    private int ScopeDepth(IWorkflowDefinition scope)
+    {
+        var depth = 0;
+        while (!scope.IsRootScope && scope is Activity container)
+        {
+            depth++;
+            scope = _definition.GetScopeForActivity(container.ActivityId);
+        }
+        return depth;
+    }
+
     private (IReadOnlyList<IInfrastructureEffect> Effects, EscalationHandledResult Result)
         HandleEscalationBoundaryMatch(
             EscalationBoundaryEvent boundaryEvent,
@@ -2523,6 +2907,7 @@ public class WorkflowExecution
                     hostEntry.ActivityInstanceId,
                     $"Interrupted by escalation boundary event '{boundaryEvent.ActivityId}'"));
                 effects.AddRange(BuildUserTaskCleanupEffects(hostEntry.ActivityInstanceId));
+                effects.AddRange(BuildDelegatedWorkCancelEffects(hostEntry));
             }
 
             // Unsubscribe all boundary subscriptions on the host
@@ -2568,26 +2953,98 @@ public class WorkflowExecution
         }
     }
 
-    public void TerminateForParentEscalationCancellation()
+    /// <summary>
+    /// Cancels the whole instance from outside: every active entry, at any depth, with the same
+    /// cleanup a cancelled scope gets (subscriptions, user tasks, child instances), and the
+    /// root-scope event sub-process listeners. Ends in <see cref="WorkflowCancelled"/>. No-op on
+    /// an instance that already ended, so a redelivered cancel changes nothing.
+    /// </summary>
+    public IReadOnlyList<IInfrastructureEffect> CancelInstance(string reason)
     {
-        // Cancel all active activities — recursively cancel nested scopes first,
-        // then cancel the root-level entries themselves.
-        // The list is snapshotted before iteration. CancelScopeChildren may cancel
-        // nested entries that also appear in this snapshot, so we skip entries that
-        // are already cancelled to avoid a duplicate-cancel exception from GetActiveEntry.
-        foreach (var entry in _state.GetActiveActivities().ToList())
+        if (!_state.IsStarted || _state.IsCompleted)
+            return [];
+
+        var effects = new List<IInfrastructureEffect>();
+        foreach (var entry in _state.GetActiveActivities().Where(e => e.ScopeId is null).ToList())
         {
-            if (entry.IsCancelled) continue;
-
             if (_state.HasActiveChildrenInScope(entry.ActivityInstanceId))
-                CancelScopeChildren(entry.ActivityInstanceId);
+                effects.AddRange(CancelScopeChildren(entry.ActivityInstanceId, reason));
 
-            Emit(new ActivityCancelled(
-                entry.ActivityInstanceId,
-                "Cancelled by parent interrupting escalation boundary"));
+            Emit(new ActivityCancelled(entry.ActivityInstanceId, reason));
+            effects.AddRange(BuildCancelledEntryCleanupEffects(entry));
         }
 
-        Emit(new WorkflowCancelled("Escalation: child scope cancelled by parent interrupting boundary"));
+        // Whatever the root pass didn't reach — an entry whose scope host already finished, such
+        // as a compensation handler running in a completed sub-process's scope — is cancelled too,
+        // and every compensation walk is aborted, so nothing stays active on a cancelled instance.
+        foreach (var entry in _state.GetActiveActivities().ToList())
+        {
+            Emit(new ActivityCancelled(entry.ActivityInstanceId, reason));
+            effects.AddRange(BuildCancelledEntryCleanupEffects(entry));
+        }
+        foreach (var walkScopeId in _state.ActiveCompensationWalks.Keys.ToList())
+            AbortCompensationWalk(walkScopeId == Guid.Empty ? null : walkScopeId, "InstanceCancelled");
+
+        effects.AddRange(BuildEventSubProcessPeerUnregisterEffects(
+            _definition, scopeContainerId: null,
+            scopeVariablesId: _state.GetRootVariablesId(),
+            skipStartEventActivityId: null));
+
+        Emit(new WorkflowCancelled(reason));
+        return effects.AsReadOnly();
+    }
+
+    public IReadOnlyList<IInfrastructureEffect> TerminateForParentEscalationCancellation()
+        => CancelInstance("Escalation: child scope cancelled by parent interrupting boundary");
+
+    private static (string Code, string Message) ToErrorCodeAndMessage(Exception exception)
+    {
+        if (exception is ActivityException activityException)
+        {
+            var errorState = activityException.GetActivityErrorState();
+            return (errorState.Code, errorState.Message);
+        }
+        return ("500", exception.Message);
+    }
+
+    /// <summary>
+    /// A root-scope event sub-process listener (timer, message or signal start) could not be
+    /// registered. Its trigger would never arrive, so the instance fails rather than running on
+    /// without it: active activities are cancelled, the other root listeners are unregistered,
+    /// and <see cref="WorkflowFailed"/> names the start event. A stale repeat on a terminal
+    /// instance is a no-op.
+    /// </summary>
+    private IReadOnlyList<IInfrastructureEffect> FailRootEventSubProcessListener(
+        string startEventActivityId, Exception exception)
+    {
+        if (!_state.IsStarted || _state.IsCompleted)
+            return [];
+
+        var (errorCode, errorMessage) = ToErrorCodeAndMessage(exception);
+        var effects = new List<IInfrastructureEffect>();
+
+        foreach (var active in _state.GetActiveActivities().Where(e => e.ScopeId is null).ToList())
+        {
+            if (_state.HasActiveChildrenInScope(active.ActivityInstanceId))
+                effects.AddRange(CancelScopeChildren(active.ActivityInstanceId));
+
+            Emit(new ActivityCancelled(active.ActivityInstanceId,
+                $"Event sub-process listener '{startEventActivityId}' registration failed"));
+            effects.AddRange(BuildCancelledEntryCleanupEffects(active));
+        }
+
+        effects.AddRange(BuildEventSubProcessPeerUnregisterEffects(
+            _definition, scopeContainerId: null,
+            scopeVariablesId: _state.GetRootVariablesId(),
+            skipStartEventActivityId: startEventActivityId));
+
+        Emit(new WorkflowFailed(startEventActivityId, _state.Id, errorCode, errorMessage));
+
+        if (_state.ParentWorkflowInstanceId.HasValue)
+            effects.Add(new NotifyParentFailedEffect(
+                _state.ParentWorkflowInstanceId.Value, _state.ParentActivityId!, exception));
+
+        return effects.AsReadOnly();
     }
 
     public void MergeVariables(Guid variablesId, ExpandoObject variables)
@@ -2628,18 +3085,7 @@ public class WorkflowExecution
         }
 
         // Compensation snapshot hook: capture the activity's output variables at completion time.
-        // Only for non-compensation-handler activities that have a CompensationBoundaryEvent attached.
-        if (!entry.IsCompensationHandler)
-        {
-            var scopeDef = _definition.FindScopeForActivity(entry.ActivityId);
-            if (scopeDef?.FindCompensationBoundary(entry.ActivityId) is not null)
-            {
-                var snapshot = DeepCopyExpandoObject(variables ?? new ExpandoObject());
-                Emit(new CompensableActivitySnapshotRecorded(
-                    entry.ActivityInstanceId, entry.ActivityId,
-                    snapshot, entry.ScopeId));
-            }
-        }
+        RecordCompensationSnapshotIfCompensable(entry, variables ?? new ExpandoObject());
 
         Emit(new ActivityCompleted(entry.ActivityInstanceId, entry.VariablesId, variables));
         RemoveInputScope(entry);
@@ -2650,7 +3096,7 @@ public class WorkflowExecution
         effects.AddRange(BuildBoundaryUnsubscribeEffects(entry.ActivityId, entry));
 
         // Cancel event-based gateway siblings
-        effects.AddRange(CancelEventBasedGatewaySiblings(entry.ActivityId));
+        effects.AddRange(CancelEventBasedGatewaySiblings(entry));
 
         // Clean up user task registry if applicable
         effects.AddRange(BuildUserTaskCleanupEffects(entry.ActivityInstanceId));
@@ -2668,6 +3114,11 @@ public class WorkflowExecution
     public IReadOnlyList<IInfrastructureEffect> FailActivity(
         string activityId, Guid? activityInstanceId, Exception exception, ExpandoObject? variables = null)
     {
+        // Root-scope event sub-process listeners are registered with the instance id as their
+        // host — there is no activity entry to fail.
+        if (activityInstanceId == _state.Id)
+            return FailRootEventSubProcessListener(activityId, exception);
+
         var entry = ResolveEntry(activityId, activityInstanceId);
 
         // Stale guard: if entry is already completed (or pruned since), ignore stale callbacks
@@ -2677,20 +3128,7 @@ public class WorkflowExecution
         if (variables is not null && ((IDictionary<string, object?>)variables).Count == 0)
             variables = null;
 
-        // Extract error code from exception type
-        string errorCode;
-        string errorMessage;
-        if (exception is ActivityException activityException)
-        {
-            var errorState = activityException.GetActivityErrorState();
-            errorCode = errorState.Code;
-            errorMessage = errorState.Message;
-        }
-        else
-        {
-            errorCode = "500";
-            errorMessage = exception.Message;
-        }
+        var (errorCode, errorMessage) = ToErrorCodeAndMessage(exception);
 
         Emit(new ActivityFailed(entry.ActivityInstanceId, errorCode, errorMessage));
 
@@ -2698,6 +3136,17 @@ public class WorkflowExecution
 
         // Clean up user task registry if applicable
         effects.AddRange(BuildUserTaskCleanupEffects(entry.ActivityInstanceId));
+
+        // A compensation handler's failure is the failure of the event that asked for the
+        // compensation: the walk fails its thrower, and the error is caught from there
+        // (AdvanceCompensationWalkIfHandlerCompleted). Catching it from the handler's own place
+        // would let the error event sub-process that threw the compensation catch itself (#1135).
+        if (entry.IsCompensationHandler)
+        {
+            if (variables is not null)
+                Emit(new VariablesMerged(entry.VariablesId, variables));
+            return effects.AsReadOnly();
+        }
 
         // Search for boundary error handler
         var boundaryHandler = _definition.FindBoundaryErrorHandler(activityId, errorCode);
@@ -2708,21 +3157,20 @@ public class WorkflowExecution
 
             // Find the attached-to entry (may differ from the failed activity if
             // the boundary is on a parent subprocess)
-            var attachedEntry = _state.GetFirstActive(attachedToActivityId);
+            var attachedEntry = FindBoundaryHost(entry, attachedToActivityId);
 
             // Suppress premature Error Boundary fire when the boundary is on a Transaction host.
             // FindBoundaryErrorHandler() bubbles past TX scope boundaries and would fire immediately,
             // but BPMN §10.4.3 requires the compensation walk to complete first.
-            // Comp walk handler failures emit CompensationWalkFailed (not FailActivity), so the
-            // Hazard-state case here is defensive-only.
-            var attachedActivity = scope.GetActivity(attachedToActivityId);
-            if (attachedActivity is Activities.Transaction && attachedEntry is not null
-                && (!_state.TransactionOutcomes.TryGetValue(attachedEntry.ActivityInstanceId, out var priorTxOutcome)
-                    || priorTxOutcome.Outcome == TransactionOutcome.Completed))
+            // A Transaction already Cancelled or in Hazard is not open, and nothing fails inside
+            // it any more: a failed compensation handler never reaches this search.
+            // The same holds for any Transaction the error leaves on its way to the boundary: the
+            // innermost one ends in Hazard first and its own failure travels on from there (#1122).
+            if (FindInnermostOpenTransactionOnErrorPath(entry, attachedEntry) is { } hazardTx)
             {
                 // Cancel remaining active TX scope siblings so all scope entries reach IsCompleted,
                 // enabling InitiateTransactionHazardFlowIfNeeded() to detect the Hazard condition.
-                effects.AddRange(CancelScopeChildren(attachedEntry.ActivityInstanceId, "CancelledByHazard"));
+                effects.AddRange(CancelScopeChildren(hazardTx.ActivityInstanceId, "CancelledByHazard"));
                 return effects.AsReadOnly();
             }
 
@@ -2743,6 +3191,7 @@ public class WorkflowExecution
                     attachedEntry.ActivityInstanceId,
                     $"Interrupted by boundary error event '{boundaryEvent.ActivityId}'"));
                 effects.AddRange(BuildUserTaskCleanupEffects(attachedEntry.ActivityInstanceId));
+                effects.AddRange(BuildDelegatedWorkCancelEffects(attachedEntry));
             }
 
             // Unsubscribe all boundary subscriptions on the attached activity
@@ -2797,6 +3246,50 @@ public class WorkflowExecution
     }
 
     /// <summary>
+    /// The live entry a boundary attached to <paramref name="attachedToActivityId"/> belongs to, as
+    /// seen from <paramref name="fromEntry"/>: the entry itself or the nearest enclosing scope host
+    /// with that id. A multi-instance iteration shares its host's id but is never the boundary host,
+    /// so the walk continues to the host (#844). Null when no such live entry encloses it.
+    /// </summary>
+    private ActivityInstanceEntry? FindBoundaryHost(ActivityInstanceEntry fromEntry, string attachedToActivityId)
+    {
+        for (ActivityInstanceEntry? current = fromEntry; current is not null;
+             current = current.ScopeId is { } scopeId ? _state.FindEntry(scopeId) : null)
+        {
+            if (current.ActivityId == attachedToActivityId && current.MultiInstanceIndex is null)
+                return current.IsCompleted ? null : current;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// The innermost Transaction, still without a Cancelled or Hazard outcome, that an error
+    /// raised by <paramref name="failedEntry"/> leaves on its way to the boundary host
+    /// <paramref name="boundaryHost"/> (inclusive). Null when the boundary sits on the failed
+    /// activity itself or no such Transaction lies on the path.
+    /// </summary>
+    private ActivityInstanceEntry? FindInnermostOpenTransactionOnErrorPath(
+        ActivityInstanceEntry failedEntry, ActivityInstanceEntry? boundaryHost)
+    {
+        if (boundaryHost is null || boundaryHost.ActivityInstanceId == failedEntry.ActivityInstanceId)
+            return null;
+
+        for (var scopeId = failedEntry.ScopeId; scopeId is { } id; )
+        {
+            var host = _state.FindEntry(id);
+            if (host is null) return null;
+            if (!host.IsCompleted
+                && _definition.GetActivityAcrossScopes(host.ActivityId) is Activities.Transaction
+                && (!_state.TransactionOutcomes.TryGetValue(host.ActivityInstanceId, out var outcome)
+                    || outcome.Outcome == TransactionOutcome.Completed))
+                return host;
+            if (host.ActivityInstanceId == boundaryHost.ActivityInstanceId) return null;
+            scopeId = host.ScopeId;
+        }
+        return null;
+    }
+
+    /// <summary>
     /// If an EventSubProcess with a matching ErrorStartEvent exists in an enclosing
     /// scope, spawns it (interrupting) and cancels siblings. Returns true if activated.
     /// Slice B: error trigger only. Peer timer/message/signal listener deregistration
@@ -2836,7 +3329,7 @@ public class WorkflowExecution
                 Emit(new ActivityCancelled(
                     sibling.ActivityInstanceId,
                     $"Scope cancelled by error event sub-process '{eventSubProcess.ActivityId}'"));
-                effects.AddRange(BuildUserTaskCleanupEffects(sibling.ActivityInstanceId));
+                effects.AddRange(BuildCancelledEntryCleanupEffects(sibling));
             }
         }
 
@@ -2854,6 +3347,7 @@ public class WorkflowExecution
         // 3. Child variable scope for the handler (isolated — not merged back).
         var handlerScopeId = Guid.NewGuid();
         Emit(new ChildVariableScopeCreated(handlerScopeId, enclosingScopeVariablesId));
+        Emit(new ScopeHostExecutionScopeOpened(espInstanceId, handlerScopeId));
 
         // Variables reported with the failure go where the handler reads them: its own scope.
         // The failed activity's scope may be a branch or iteration scope the handler cannot see.
@@ -2917,7 +3411,7 @@ public class WorkflowExecution
                         effects.AddRange(CancelScopeChildren(sibling.ActivityInstanceId));
 
                     Emit(new ActivityCancelled(sibling.ActivityInstanceId, cancelReason));
-                    effects.AddRange(BuildUserTaskCleanupEffects(sibling.ActivityInstanceId));
+                    effects.AddRange(BuildCancelledEntryCleanupEffects(sibling));
                 }
             }
         }
@@ -2934,6 +3428,7 @@ public class WorkflowExecution
 
         var handlerScopeId = Guid.NewGuid();
         Emit(new ChildVariableScopeCreated(handlerScopeId, enclosingScopeVariablesId));
+        Emit(new ScopeHostExecutionScopeOpened(espInstanceId, handlerScopeId));
 
         // Non-interrupting: seed the isolated handler scope with a snapshot of the
         // enclosing scope's merged variables so the handler sees a consistent view
@@ -2979,7 +3474,8 @@ public class WorkflowExecution
     private IReadOnlyList<IInfrastructureEffect> TryActivateTimerEventSubProcess(
         EventSubProcess eventSubProcess,
         IWorkflowDefinition enclosingScope,
-        Guid scopeContainerHostId)
+        Guid scopeContainerHostId,
+        DateTimeOffset? dueAt)
     {
         var timerStart = eventSubProcess.Activities.OfType<TimerStartEvent>().First();
 
@@ -3006,6 +3502,14 @@ public class WorkflowExecution
                 && e.ScopeId == enclosingScopeContainerId))
             return [];
 
+        // A spent timer (a bounded cycle past its last repetition, a non-interrupting one-shot
+        // that fired) or a redelivered tick of a repetition that fired neither runs the handler
+        // nor restarts the count (#1136, #1137).
+        var hostId = enclosingScopeContainerId ?? _state.Id;
+        if (IgnoredTickEffects(hostId, timerStart.ActivityId, dueAt) is { } ignored)
+            return ignored;
+        var tracked = _state.GetTimerCycleState(hostId, timerStart.ActivityId);
+
         var enclosingScopeVariablesId = ResolveEnclosingScopeVariablesId(enclosingScopeContainerId);
         var effects = new List<IInfrastructureEffect>();
 
@@ -3020,15 +3524,27 @@ public class WorkflowExecution
         // the callback grain self-deactivates. For interrupting cycle, the peer
         // unregister path invoked by SpawnEventSubProcessHandler will tear the
         // subscription down — we only re-register for non-interrupting cycle.
+        // The remaining repetitions live in state per (scope host, timer start), like a boundary
+        // cycle timer's; the definition only seeds the first fire. The last repetition leaves an
+        // exhausted marker that the scope's close removes (#1136).
         if (!eventSubProcess.IsInterrupting
-            && timerStart.TimerDefinition.Type == TimerType.Cycle)
+            && timerStart.TimerDefinition.Type != TimerType.Cycle)
         {
-            var nextCycle = timerStart.TimerDefinition.DecrementCycle();
+            // A non-interrupting one-shot fired: it is spent for this scope (#1137).
+            Emit(new TimerCycleUpdated(hostId, timerStart.ActivityId, timerStart.TimerDefinition, dueAt));
+        }
+        else if (!eventSubProcess.IsInterrupting)
+        {
+            var currentCycle = tracked ?? timerStart.TimerDefinition;
+            var nextCycle = currentCycle.DecrementCycle();
+            // Journaled for an infinite cycle (R/) too: the fired tick's due time is recorded.
+            Emit(new TimerCycleUpdated(hostId, timerStart.ActivityId,
+                nextCycle ?? currentCycle.ToExhaustedCycle(), dueAt));
             if (nextCycle is not null)
             {
                 effects.Add(new RegisterTimerEffect(
                     _state.Id,
-                    enclosingScopeContainerId ?? _state.Id,
+                    hostId,
                     timerStart.ActivityId,
                     nextCycle.GetDueTime()));
             }
@@ -3165,6 +3681,9 @@ public class WorkflowExecution
     /// — the same value used at registration — so unsubscribe targets the same
     /// subscription entry. Callers pass the enclosing scope's variables id (e.g. the
     /// SubProcess host's variables or the root variables).
+    ///
+    /// Also drops the remaining-repetition count of each unregistered cycle timer, so a closed
+    /// scope leaves no cycle tracking behind.
     /// </summary>
     private List<IInfrastructureEffect> BuildEventSubProcessPeerUnregisterEffects(
         IWorkflowDefinition scope, Guid? scopeContainerId, Guid scopeVariablesId,
@@ -3174,6 +3693,10 @@ public class WorkflowExecution
         var list = new List<IInfrastructureEffect>();
         foreach (var (_, timerStart) in scope.GetEventSubProcessTimers())
         {
+            // The scope closes: a cycle's remaining repetitions go with its listener, skipped or
+            // not (#1136).
+            if (_state.GetTimerCycleState(hostId, timerStart.ActivityId) is not null)
+                Emit(new TimerCycleUpdated(hostId, timerStart.ActivityId, null));
             if (timerStart.ActivityId == skipStartEventActivityId) continue;
             list.Add(new UnregisterTimerEffect(_state.Id, hostId, timerStart.ActivityId));
         }
@@ -3188,7 +3711,7 @@ public class WorkflowExecution
         {
             if (signalStart.ActivityId == skipStartEventActivityId) continue;
             var signalDef = _definition.GetSignalDefinition(signalStart.SignalDefinitionId);
-            list.Add(new UnsubscribeSignalEffect(signalDef.Name, _state.Id, signalStart.ActivityId));
+            list.Add(new UnsubscribeSignalEffect(signalDef.Name, _state.Id, signalStart.ActivityId, hostId));
         }
         return list;
     }
@@ -3218,10 +3741,16 @@ public class WorkflowExecution
             $"Could not locate enclosing scope entry for '{targetScopeActivityId}' from failing entry '{failedEntry.ActivityId}'");
     }
 
+    /// <summary>
+    /// The variable scope an event sub-process in this container reads and is seeded from: the
+    /// container's own execution scope, not the scope the container host runs in (#840).
+    /// </summary>
     private Guid ResolveEnclosingScopeVariablesId(Guid? enclosingScopeContainerId)
     {
         if (enclosingScopeContainerId.HasValue)
-            return _state.GetEntry(enclosingScopeContainerId.Value).VariablesId;
+            return _state.ScopeHostExecutionScopes.TryGetValue(enclosingScopeContainerId.Value, out var ownScopeId)
+                ? ownScopeId
+                : _state.GetEntry(enclosingScopeContainerId.Value).VariablesId;
 
         return _state.GetRootVariablesId();
     }
@@ -3244,10 +3773,9 @@ public class WorkflowExecution
     // --- Boundary Event Handling ---
 
     /// <summary>
-    /// Unified handler for boundary timer, message, and signal events firing.
-    /// Delegates core logic to BoundaryEventHandler service, then orchestrates
-    /// shared utilities (CancelScopeChildren, BuildBoundaryUnsubscribeEffects,
-    /// BuildUserTaskCleanupEffects).
+    /// Unified handler for boundary timer, message, and signal events firing. Interrupting:
+    /// cancels the host and releases everything it held. Non-interrupting: clones the host's
+    /// variables and re-arms a cycle timer. Either way it spawns the boundary event.
     /// </summary>
     private IReadOnlyList<IInfrastructureEffect> HandleBoundaryEventFired(
         Activity boundaryActivity,
@@ -3257,23 +3785,68 @@ public class WorkflowExecution
         ExpandoObject deliveredVariables,
         string? skipTimerActivityId,
         string? skipMessageName,
-        string? skipSignalName)
+        string? skipSignalName,
+        DateTimeOffset? timerDueAt = null)
     {
         var effects = new List<IInfrastructureEffect>();
+        Guid variablesId;
 
-        // Service handles core boundary logic (cancel/clone, variable ops, timer cycles, spawn)
-        var result = _boundaryEvents.HandleFired(
-            boundaryActivity, attachedToActivityId, isInterrupting,
-            hostEntry, deliveredVariables);
-
-        // Add timer effects from service
-        effects.AddRange(result.TimerEffects);
-
-        if (result.IsInterrupting)
+        if (isInterrupting)
         {
-            // Aggregate orchestrates shared utilities for interrupting path
-            effects.AddRange(BuildUserTaskCleanupEffects(result.HostActivityInstanceId));
-            effects.AddRange(CancelScopeChildren(result.HostActivityInstanceId));
+            Emit(new ActivityCancelled(
+                hostEntry.ActivityInstanceId,
+                $"Interrupted by boundary event '{boundaryActivity.ActivityId}'"));
+            variablesId = hostEntry.VariablesId;
+        }
+        else
+        {
+            // Non-interrupting: the host keeps running; the boundary path gets a detached copy.
+            variablesId = Guid.NewGuid();
+            Emit(new VariableScopeCloned(variablesId, hostEntry.VariablesId, Detached: true));
+
+            // A one-shot timer is spent for its host once it fired (#1137).
+            if (boundaryActivity is BoundaryTimerEvent { TimerDefinition.Type: not TimerType.Cycle } oneShot)
+                Emit(new TimerCycleUpdated(
+                    hostEntry.ActivityInstanceId, oneShot.ActivityId, oneShot.TimerDefinition, timerDueAt));
+
+            // A cycle timer re-arms with one repetition fewer (tracked state, else the definition);
+            // the last repetition leaves the exhausted marker, so a late tick is stale (#1136).
+            if (boundaryActivity is BoundaryTimerEvent boundaryTimer
+                && boundaryTimer.TimerDefinition.Type == TimerType.Cycle)
+            {
+                var currentCycle = _state.GetTimerCycleState(
+                    hostEntry.ActivityInstanceId, boundaryTimer.ActivityId)
+                    ?? boundaryTimer.TimerDefinition;
+                var nextCycle = currentCycle.DecrementCycle();
+                Emit(new TimerCycleUpdated(hostEntry.ActivityInstanceId, boundaryTimer.ActivityId,
+                    nextCycle ?? currentCycle.ToExhaustedCycle(), timerDueAt));
+                if (nextCycle is not null)
+                    effects.Add(new RegisterTimerEffect(
+                        _state.Id, hostEntry.ActivityInstanceId, boundaryTimer.ActivityId, nextCycle.GetDueTime()));
+            }
+        }
+
+        var boundaryInstanceId = Guid.NewGuid();
+        Emit(new ActivitySpawned(
+            ActivityInstanceId: boundaryInstanceId,
+            ActivityId: boundaryActivity.ActivityId,
+            ActivityType: boundaryActivity.GetType().Name,
+            VariablesId: variablesId,
+            ScopeId: hostEntry.ScopeId,
+            MultiInstanceIndex: null,
+            TokenId: null));
+
+        // The delivered payload (e.g. a message's variables) is the boundary event's result: it
+        // sits in the event's local scope until completion, where its output mappings filter it
+        // (or, without outputs, all of it merges into the scope above).
+        if (((IDictionary<string, object?>)deliveredVariables).Count > 0)
+            Emit(new ActivityInputScopeOpened(boundaryInstanceId, Guid.NewGuid(), deliveredVariables));
+
+        if (isInterrupting)
+        {
+            effects.AddRange(BuildUserTaskCleanupEffects(hostEntry.ActivityInstanceId));
+            effects.AddRange(BuildDelegatedWorkCancelEffects(hostEntry));
+            effects.AddRange(CancelScopeChildren(hostEntry.ActivityInstanceId));
 
             // Clean up child variable scope of the interrupted sub-process
             // Filter to scopes that have a parent (i.e. true child scopes), rather than
@@ -3290,18 +3863,61 @@ public class WorkflowExecution
             }
 
             effects.AddRange(BuildBoundaryUnsubscribeEffects(
-                result.AttachedToActivityId, hostEntry,
+                attachedToActivityId, hostEntry,
                 skipTimerActivityId, skipMessageName, skipSignalName));
 
             // An interrupted intermediate catch host must also drop its OWN trigger
             // subscription. Otherwise e.g. a message catch's correlation grain stays
             // subscribed forever and the next instance with the same correlation key fails
             // with "Duplicate subscription" (#759).
-            var hostActivity = _definition.GetActivityAcrossScopes(result.AttachedToActivityId);
+            var hostActivity = _definition.GetActivityAcrossScopes(attachedToActivityId);
             effects.AddRange(BuildCatchEventTriggerCleanupEffects(hostActivity, hostEntry));
         }
 
         return effects.AsReadOnly();
+    }
+
+    /// <summary>
+    /// Re-arms a non-interrupting message (<paramref name="messages"/>) or signal boundary after it
+    /// fired: the correlation grain consumed its subscription on delivery, and BPMN lets the
+    /// boundary fire again while its host stays active (#1138). For a multiple boundary every
+    /// definition of the fired kind subscribes again; a subscriber that is still subscribed is a
+    /// no-op in both correlation grains. Both grains are [Reentrant] and buffer a subscribe that
+    /// arrives mid-delivery, as for a non-interrupting event sub-process. The key resolves against
+    /// the host's execution scope, as at registration (<see cref="BoundarableActivity"/>).
+    /// </summary>
+    private List<IInfrastructureEffect> BuildBoundaryResubscribeEffects(
+        Activity boundaryActivity, ActivityInstanceEntry hostEntry, bool messages)
+    {
+        var (isInterrupting, definitions) = boundaryActivity switch
+        {
+            MessageBoundaryEvent m => (m.IsInterrupting, (List<EventDefinition>)[new MessageEventDef(m.MessageDefinitionId)]),
+            SignalBoundaryEvent s => (s.IsInterrupting, [new SignalEventDef(s.SignalDefinitionId)]),
+            MultipleBoundaryEvent multi => (multi.IsInterrupting, multi.Definitions),
+            _ => (true, [])
+        };
+
+        var effects = new List<IInfrastructureEffect>();
+        if (isInterrupting) return effects;
+
+        foreach (var definition in definitions)
+        {
+            if (messages && definition is MessageEventDef msgDef)
+            {
+                var messageDef = _definition.GetMessageDefinition(msgDef.MessageDefinitionId);
+                effects.Add(new SubscribeMessageEffect(
+                    messageDef.Name, ResolveCorrelationKey(messageDef, hostEntry.ExecutionVariablesId),
+                    _state.Id, boundaryActivity.ActivityId, hostEntry.ActivityInstanceId));
+            }
+            else if (!messages && definition is SignalEventDef sigDef)
+            {
+                effects.Add(new SubscribeSignalEffect(
+                    _definition.GetSignalDefinition(sigDef.SignalDefinitionId).Name,
+                    _state.Id, boundaryActivity.ActivityId, hostEntry.ActivityInstanceId));
+            }
+        }
+
+        return effects;
     }
 
     /// <summary>
@@ -3328,7 +3944,12 @@ public class WorkflowExecution
 
             case SignalIntermediateCatchEvent sigCatch:
                 var signalDef = _definition.GetSignalDefinition(sigCatch.SignalDefinitionId);
-                effects.Add(new UnsubscribeSignalEffect(signalDef.Name, _state.Id, catchActivity.ActivityId));
+                effects.Add(new UnsubscribeSignalEffect(signalDef.Name, _state.Id, catchActivity.ActivityId, catchEntry.ActivityInstanceId));
+                break;
+
+            case ConditionalIntermediateCatchEvent:
+                if (_state.ConditionalWatchers.Any(w => w.ActivityInstanceId == catchEntry.ActivityInstanceId))
+                    Emit(new ConditionalWatcherCleared(catchEntry.ActivityInstanceId));
                 break;
 
             case MultipleIntermediateCatchEvent multiCatch:
@@ -3403,8 +4024,7 @@ public class WorkflowExecution
                 entry.ActivityInstanceId,
                 cancellationReason));
 
-            // Clean up user task registry if this is a user task
-            effects.AddRange(BuildUserTaskCleanupEffects(entry.ActivityInstanceId));
+            effects.AddRange(BuildCancelledEntryCleanupEffects(entry));
         }
 
         // Unregister event sub-process listeners declared inside the cancelled scope
@@ -3415,9 +4035,10 @@ public class WorkflowExecution
             var scopeActivity = _definition.GetActivityAcrossScopes(scopeEntry.ActivityId);
             if (scopeActivity is SubProcess cancelledSub)
             {
+                // Keys resolve against the sub-process's own scope, where they were registered.
                 effects.AddRange(BuildEventSubProcessPeerUnregisterEffects(
                     cancelledSub, scopeId,
-                    scopeVariablesId: scopeEntry.VariablesId,
+                    scopeVariablesId: ResolveEnclosingScopeVariablesId(scopeId),
                     skipStartEventActivityId: null));
             }
         }
@@ -3427,51 +4048,44 @@ public class WorkflowExecution
 
     // --- Boundary Unsubscribe Helpers ---
 
-    private List<IInfrastructureEffect> BuildBoundaryUnsubscribeEffects(
-        string activityId, ActivityInstanceEntry hostEntry)
+    /// <summary>
+    /// Everything a cancelled entry still holds outside the aggregate, released in one place
+    /// (#847): its user-task record, its own catch trigger (timer, message, signal, conditional),
+    /// its boundary subscriptions and watchers, and the work it delegated (a call activity's child
+    /// instance, a running custom task).
+    /// Call it right after the entry's <see cref="ActivityCancelled"/>.
+    /// </summary>
+    private List<IInfrastructureEffect> BuildCancelledEntryCleanupEffects(ActivityInstanceEntry entry)
+    {
+        var effects = BuildUserTaskCleanupEffects(entry.ActivityInstanceId);
+        var activity = _definition.FindScopeForActivity(entry.ActivityId)?.GetActivity(entry.ActivityId);
+        if (activity is null) return effects;
+
+        effects.AddRange(BuildCatchEventTriggerCleanupEffects(activity, entry));
+
+        // Boundaries belong to a multi-instance host, not to its iterations.
+        if (entry.MultiInstanceIndex is null)
+            effects.AddRange(BuildBoundaryUnsubscribeEffects(entry.ActivityId, entry));
+
+        effects.AddRange(BuildDelegatedWorkCancelEffects(entry));
+        return effects;
+    }
+
+    /// <summary>
+    /// Work a cancelled entry handed to someone else is cancelled too: a call activity's child
+    /// instance (#847), and a custom task a dispatch is running — its worker's handler token is
+    /// cancelled (#786). A deferred task (a claim with no lease) has no dispatch waiting on it. A
+    /// lease that already ran out still gets the cancel: its dispatch may be alive but late to
+    /// renew, and a cancel that reaches no delivery is a no-op.
+    /// </summary>
+    private static List<IInfrastructureEffect> BuildDelegatedWorkCancelEffects(ActivityInstanceEntry entry)
     {
         var effects = new List<IInfrastructureEffect>();
-        var scope = _definition.FindScopeForActivity(activityId);
-        if (scope is null) return effects;
-
-        // Boundary timer events
-        foreach (var boundaryTimer in scope.GetBoundaryTimerEvents(activityId))
-        {
-            effects.Add(new UnregisterTimerEffect(
-                _state.Id, hostEntry.ActivityInstanceId, boundaryTimer.ActivityId));
-        }
-
-        // Boundary message events
-        foreach (var boundaryMsg in scope.GetBoundaryMessageEvents(activityId))
-        {
-            var messageDef = _definition.GetMessageDefinition(boundaryMsg.MessageDefinitionId);
-            var correlationKey = ResolveCorrelationKey(messageDef, hostEntry.VariablesId);
-            effects.Add(new UnsubscribeMessageEffect(messageDef.Name, correlationKey));
-        }
-
-        // Boundary signal events
-        foreach (var boundarySig in scope.GetBoundarySignalEvents(activityId))
-        {
-            var signalDef = _definition.GetSignalDefinition(boundarySig.SignalDefinitionId);
-            effects.Add(new UnsubscribeSignalEffect(signalDef.Name, _state.Id, boundarySig.ActivityId));
-        }
-
-        // Conditional boundary watchers — clear from aggregate state (no external grain to unsubscribe)
-        foreach (var watcher in _state.ConditionalWatchers
-            .Where(w => scope.Activities.OfType<ConditionalBoundaryEvent>()
-                .Any(cb => cb.ActivityId == w.ActivityId && cb.AttachedToActivityId == activityId))
-            .ToList())
-        {
-            Emit(new ConditionalWatcherCleared(watcher.ActivityInstanceId));
-        }
-
-        // Boundary multiple events
-        foreach (var boundaryMulti in scope.GetBoundaryMultipleEvents(activityId))
-        {
-            effects.AddRange(BuildMultipleBoundaryUnsubscribeEffects(
-                boundaryMulti, hostEntry, skipActivityId: null, skipMessageName: null, skipSignalName: null));
-        }
-
+        if (entry.ChildWorkflowInstanceId is Guid childId)
+            effects.Add(new CancelChildWorkflowEffect(childId,
+                $"Call activity '{entry.ActivityId}' was cancelled in the parent instance"));
+        if (entry.CustomTaskClaimId is Guid dispatchId && entry.CustomTaskClaimUntil is not null)
+            effects.Add(new CancelCustomTaskEffect(entry.ActivityInstanceId, dispatchId));
         return effects;
     }
 
@@ -3481,7 +4095,7 @@ public class WorkflowExecution
     /// </summary>
     private List<IInfrastructureEffect> BuildBoundaryUnsubscribeEffects(
         string activityId, ActivityInstanceEntry hostEntry,
-        string? skipTimerActivityId, string? skipMessageName, string? skipSignalName)
+        string? skipTimerActivityId = null, string? skipMessageName = null, string? skipSignalName = null)
     {
         var effects = new List<IInfrastructureEffect>();
         var scope = _definition.FindScopeForActivity(activityId);
@@ -3509,7 +4123,17 @@ public class WorkflowExecution
         {
             var signalDef = _definition.GetSignalDefinition(boundarySig.SignalDefinitionId);
             if (signalDef.Name == skipSignalName) continue;
-            effects.Add(new UnsubscribeSignalEffect(signalDef.Name, _state.Id, boundarySig.ActivityId));
+            effects.Add(new UnsubscribeSignalEffect(signalDef.Name, _state.Id, boundarySig.ActivityId, hostEntry.ActivityInstanceId));
+        }
+
+        // Conditional boundary watchers are keyed by the host instance; nothing external to release.
+        foreach (var watcher in _state.ConditionalWatchers
+            .Where(w => w.ActivityInstanceId == hostEntry.ActivityInstanceId
+                && scope.Activities.OfType<ConditionalBoundaryEvent>()
+                    .Any(cb => cb.ActivityId == w.ActivityId && cb.AttachedToActivityId == activityId))
+            .ToList())
+        {
+            Emit(new ConditionalWatcherCleared(watcher.ActivityInstanceId));
         }
 
         // Boundary multiple events (skip definitions that just fired)
@@ -3526,16 +4150,19 @@ public class WorkflowExecution
     }
 
     private List<IInfrastructureEffect> CancelEventBasedGatewaySiblings(
-        string completedActivityId)
+        ActivityInstanceEntry completedEntry)
     {
         var effects = new List<IInfrastructureEffect>();
-        var siblings = _definition.GetEventBasedGatewaySiblings(completedActivityId);
+        var siblings = _definition.GetEventBasedGatewaySiblings(completedEntry.ActivityId);
 
         if (siblings.Count == 0) return effects;
 
         foreach (var siblingId in siblings)
         {
-            var siblingEntry = _state.GetFirstActive(siblingId);
+            // Only the sibling of this gateway pass: the same scope instance, not another
+            // multi-instance iteration's or another scope's copy of the gateway (#844).
+            var siblingEntry = _state.GetActiveActivities()
+                .FirstOrDefault(e => e.ActivityId == siblingId && e.ScopeId == completedEntry.ScopeId);
             if (siblingEntry is null) continue;
 
             Emit(new ActivityCancelled(
@@ -3579,7 +4206,7 @@ public class WorkflowExecution
                     var signalDef = _definition.GetSignalDefinition(sigDef.SignalDefinitionId);
                     if (signalDef.Name == skipSignalName) continue;
                     effects.Add(new UnsubscribeSignalEffect(
-                        signalDef.Name, _state.Id, multipleEvent.ActivityId));
+                        signalDef.Name, _state.Id, multipleEvent.ActivityId, completedEntry.ActivityInstanceId));
                     break;
 
                 case TimerEventDef:
@@ -3628,7 +4255,7 @@ public class WorkflowExecution
                     var signalDef = _definition.GetSignalDefinition(sigDef.SignalDefinitionId);
                     if (signalDef.Name == skipSignalName) continue;
                     effects.Add(new UnsubscribeSignalEffect(
-                        signalDef.Name, _state.Id, boundaryMulti.ActivityId));
+                        signalDef.Name, _state.Id, boundaryMulti.ActivityId, hostEntry.ActivityInstanceId));
                     break;
             }
         }
@@ -3677,6 +4304,92 @@ public class WorkflowExecution
         var stamped = Stamp(snapshotted);
         Apply(stamped);
         _uncommittedEvents.Add(stamped);
+
+        if (stamped is ActivityCompleted completed)
+        {
+            _transitionsPending = true;
+            if (((IDictionary<string, object?>)completed.Variables).Count > 0)
+                _recentWrites.Add((completed.VariablesId, completed.Variables));
+        }
+    }
+
+    // An activity completed whose outgoing transitions the execution loop has not taken yet: an
+    // end event must not complete the instance now, as a successor is about to spawn. Not state.
+    private bool _transitionsPending;
+
+    /// <summary>
+    /// The execution loop took the transitions of every completion so far. Until it says so, an end
+    /// event defers the instance's completion to <see cref="TryDeferredWorkflowCompletion"/>.
+    /// </summary>
+    public void MarkTransitionsTaken() => _transitionsPending = false;
+
+    // What completions wrote, and into which scope, since the last ShareRecentWritesWithWatchers;
+    // not state, never journaled.
+    private List<(Guid VariablesId, ExpandoObject Variables)> _recentWrites = [];
+
+    /// <summary>True when a completion wrote variables that conditional watchers have not seen yet.</summary>
+    public bool HasRecentWrites => _recentWrites.Count > 0;
+
+    /// <summary>
+    /// Process data is shared (BPMN), but a watcher reads its own scope, which a write on another
+    /// parallel branch never reaches (#784). Merges each recent write into the scope of every
+    /// conditional watcher that can't see it, as journaled events, so the watcher's next evaluation
+    /// and its false-to-true edge detection see a stable value. A branch's scope — a parallel
+    /// branch's clone, a non-interrupting boundary's detached clone — is shared. A write into an
+    /// isolated scope — a non-interrupting event sub-process, a multi-instance iteration — stays
+    /// there: it is never merged into the rest of the instance either.
+    /// </summary>
+    public void ShareRecentWritesWithWatchers()
+    {
+        var writes = _recentWrites;
+        _recentWrites = [];
+        if (_state.ConditionalWatchers.Count == 0) return;
+
+        var isolated = IsolatedScopeIds();
+        var shared = writes.Where(w => !IsInIsolatedScope(w.VariablesId, isolated)).ToList();
+        if (shared.Count == 0) return;
+
+        foreach (var watcher in _state.ConditionalWatchers.ToList())
+        {
+            var visible = ScopeChain(watcher.VariablesId);
+            var current = (IDictionary<string, object?>)_state.GetMergedVariables(watcher.VariablesId);
+            var delta = new ExpandoObject();
+            var deltaDict = (IDictionary<string, object?>)delta;
+            foreach (var (scopeId, variables) in shared)
+            {
+                if (visible.Contains(scopeId)) continue;
+                foreach (var (key, value) in (IDictionary<string, object?>)variables)
+                    if (!current.TryGetValue(key, out var existing) || !Equals(existing, value))
+                        deltaDict[key] = value;
+            }
+            if (deltaDict.Count > 0)
+                Emit(new VariablesMerged(watcher.VariablesId, delta));
+        }
+    }
+
+    private HashSet<Guid> IsolatedScopeIds()
+    {
+        var isolated = new HashSet<Guid>();
+        foreach (var entry in _state.Entries)
+        {
+            if (entry.MultiInstanceIndex is not null)
+                isolated.Add(entry.VariablesId);
+            else if (_state.ScopeHostExecutionScopes.TryGetValue(entry.ActivityInstanceId, out var ownScope)
+                && _definition.GetActivityAcrossScopes(entry.ActivityId) is EventSubProcess { IsInterrupting: false })
+                isolated.Add(ownScope);
+        }
+        return isolated;
+    }
+
+    private bool IsInIsolatedScope(Guid variablesId, HashSet<Guid> isolated)
+        => ScopeChain(variablesId).Overlaps(isolated);
+
+    private HashSet<Guid> ScopeChain(Guid variablesId)
+    {
+        var chain = new HashSet<Guid>();
+        for (Guid? id = variablesId; id is { } current && chain.Add(current);)
+            id = _state.VariableStates.FirstOrDefault(v => v.Id == current)?.ParentVariablesId;
+        return chain;
     }
 
     /// <summary>
@@ -3787,16 +4500,16 @@ public class WorkflowExecution
                 _state.RemoveGatewayFork(e.ForkInstanceId);
                 break;
             case ComplexGatewayJoinStateCreated e:
-                _state.CreateComplexGatewayJoinState(e.GatewayActivityId, e.FirstActivityInstanceId, e.ActivationCondition, e.WorkflowInstanceId);
+                _state.CreateComplexGatewayJoinState(e.GatewayActivityId, e.ScopeId, e.FirstActivityInstanceId, e.ActivationCondition, e.WorkflowInstanceId);
                 break;
             case ComplexGatewayJoinStateTokenIncremented e:
-                _state.IncrementComplexGatewayTokenCount(e.GatewayActivityId);
+                _state.IncrementComplexGatewayTokenCount(e.GatewayActivityId, e.ScopeId);
                 break;
             case ComplexGatewayJoinStateFired e:
-                _state.MarkComplexGatewayJoinFired(e.GatewayActivityId);
+                _state.MarkComplexGatewayJoinFired(e.GatewayActivityId, e.ScopeId, e.ExpectedTokenCount);
                 break;
             case ComplexGatewayJoinStateRemoved e:
-                _state.RemoveComplexGatewayJoinState(e.GatewayActivityId);
+                _state.RemoveComplexGatewayJoinState(e.GatewayActivityId, e.ScopeId);
                 break;
             case ParentInfoSet e:
                 _state.SetParentInfo(e.ParentInstanceId, e.ParentActivityId);
@@ -3826,8 +4539,17 @@ public class WorkflowExecution
                 if (_state.UserTasks.TryGetValue(e.ActivityInstanceId, out var cancelledTask))
                     cancelledTask.Cancel();
                 break;
+            case CustomTaskClaimed e:
+                if (_state.FindEntry(e.ActivityInstanceId) is { IsCompleted: false } claimed
+                    && !claimed.IsCustomTaskClaimedByOther(e.DispatchId, e.OccurredAt))
+                    claimed.ClaimCustomTask(e.DispatchId, e.LeaseUntil);
+                break;
+            case CustomTaskClaimReleased e:
+                if (_state.FindEntry(e.ActivityInstanceId) is { } released && released.CustomTaskClaimId == e.DispatchId)
+                    released.ReleaseCustomTaskClaim();
+                break;
             case TimerCycleUpdated e:
-                _state.SetTimerCycleState(e.HostActivityInstanceId, e.TimerActivityId, e.RemainingCycle);
+                _state.SetTimerCycleState(e.HostActivityInstanceId, e.TimerActivityId, e.RemainingCycle, e.FiredDueAt);
                 break;
             case ConditionalWatcherRegistered e:
                 _state.AddConditionalWatcher(e.ActivityInstanceId, e.ActivityId, e.ConditionExpression, e.VariablesId);
@@ -3851,17 +4573,19 @@ public class WorkflowExecution
                     _state.StartCompensationWalk(e.ScopeId, new CompensationWalkState(e.ScopeId, e.TargetActivityRef, e.ThrowerActivityInstanceId));
                 break;
             case CompensationHandlerSpawned e:
-                _state.SetCompensationHandlerInstanceId(e.ScopeId, e.HandlerInstanceId);
+                _state.SetCompensationHandlerInstanceId(e.ScopeId, e.HandlerInstanceId, e.CompensatedActivityInstanceId);
                 _state.MarkCurrentHandlerEntry(e.HandlerInstanceId);
                 break;
             case CompensationEntryMarkedCompensated e:
-                _state.MarkSnapshotCompensated(e.ActivityDefinitionId, e.ScopeId);
+                _state.MarkSnapshotCompensated(e.CompensatedActivityInstanceId);
                 break;
             case CompensationWalkCompleted e:
                 _state.ClearCompensationWalk(e.ScopeId);
                 break;
-            case CompensationWalkFailed:
-                // Walk state intentionally NOT cleared — preserved for observability
+            case CompensationWalkFailed e:
+                // The journal event is the record of the failure; a walk left in state would
+                // read as still running.
+                _state.ClearCompensationWalk(e.ScopeId);
                 break;
             case CompensationWalkAborted e:
                 _state.ClearCompensationWalk(e.ScopeId);
@@ -3878,6 +4602,12 @@ public class WorkflowExecution
                 break;
             case PendingEventApplied e:
                 _state.RecordAppliedOperation(e.OpKey, e.Result);
+                break;
+            case InstanceMigrated e:
+                _state.ApplyMigration(e.MigrationId, e.SourceProcessDefinitionId, e.TargetProcessDefinitionId, e.Mappings, e.OccurredAt);
+                break;
+            case UserTaskRedefined e:
+                _state.UserTasks[e.ActivityInstanceId].Redefine(e.Assignee, e.CandidateGroups, e.CandidateUsers, e.ExpectedOutputVariables);
                 break;
             default:
                 throw new InvalidOperationException($"Unknown domain event type: {@event.GetType().Name}");
@@ -3956,7 +4686,7 @@ public class WorkflowExecution
     /// Replay-safe: does not touch <c>_definition</c>.
     /// </summary>
     private static bool IsSubProcessActivityType(string? activityType)
-        => activityType == nameof(SubProcess) || activityType == nameof(Transaction);
+        => activityType is nameof(SubProcess) or nameof(Transaction) or nameof(EventSubProcess);
 
     private void ApplyGatewayForkTokenAdded(GatewayForkTokenAdded e)
     {

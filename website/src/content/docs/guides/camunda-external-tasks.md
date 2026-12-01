@@ -15,7 +15,7 @@ It subscribes to `camunda:*`, stores waiting tasks in its own table,
 [defers](/fleans/guides/external-workers/#tasks-that-finish-later) them, and reports workers' results
 back through the REST API.
 
-Plugin 0.12.0 requires **Fleans 0.12.0 or later**.
+Plugin 0.15.0 requires **Fleans 0.15.0 or later**.
 
 Upgrading from 0.9.x: the engine now evaluates the input/output mappings, and the plugin's
 `camunda_external_tasks` table changed shape. Drain the waiting tasks, drop the table (the plugin
@@ -89,7 +89,7 @@ Then add a `docker-compose.override.yaml` next to the bundle's `docker-compose.y
 ```yaml
 services:
   fleans-plugins:
-    image: ghcr.io/nightbaker/fleans-plugins:0.12.0
+    image: ghcr.io/nightbaker/fleans-plugins:0.15.0
     networks: [fleans_default]
     ports: ["8090:8080"]
     environment:
@@ -116,12 +116,16 @@ details and every configuration setting.
 
 ## 3. Point the workers at the plugin
 
+The override above publishes the plugin on host port `8090`. A worker running on the host uses
+`http://localhost:8090/engine-rest`; a worker running as a container on the `fleans_default`
+network uses the service name and container port, `http://fleans-plugins:8080/engine-rest`.
+
 ```java
-ExternalTaskClient.create().baseUrl("http://camunda-external-task:8080/engine-rest").build();
+ExternalTaskClient.create().baseUrl("http://localhost:8090/engine-rest").build();
 ```
 
 ```js
-new Client({ baseUrl: "http://camunda-external-task:8080/engine-rest" });
+new Client({ baseUrl: "http://localhost:8090/engine-rest" });
 ```
 
 Every endpoint the official Java and JS clients call is supported: `fetchAndLock` (including

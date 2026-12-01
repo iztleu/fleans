@@ -77,6 +77,9 @@ public sealed class InstanceJournal
         for (var i = 0; i < events.Count; i++)
         {
             var evt = events[i];
+            var claimHolderBefore = evt is CustomTaskClaimed claiming
+                ? state.FindEntry(claiming.ActivityInstanceId)?.CustomTaskClaimId
+                : null;
             replay.ReplayEvent(evt);
 
             var after = CaptureVariables(state);
@@ -88,7 +91,10 @@ public sealed class InstanceJournal
                 ? spawned.ActivityId
                 : activityInstanceId is { } id ? state.FindEntry(id)?.ActivityId : null;
 
-            var (summary, kind) = Describe(evt, activityId ?? ShortId(activityInstanceId), changes.Count);
+            var activity = activityId ?? ShortId(activityInstanceId);
+            var (summary, kind) = evt is CustomTaskClaimed claim
+                ? DescribeClaim(claim, activity, claimHolderBefore, state.FindEntry(claim.ActivityInstanceId)?.CustomTaskClaimId)
+                : Describe(evt, activity, changes.Count);
             steps.Add(new JournalStep(i + 1, evt.OccurredAt, evt.GetType().Name, summary, kind,
                 activityInstanceId, activityId, changes));
         }
@@ -155,9 +161,12 @@ public sealed class InstanceJournal
         GatewayForkRemoved e => e.ForkInstanceId,
         ComplexGatewayJoinStateCreated e => e.FirstActivityInstanceId,
         ChildWorkflowLinked e => e.ActivityInstanceId,
+        CustomTaskClaimed e => e.ActivityInstanceId,
+        CustomTaskClaimReleased e => e.ActivityInstanceId,
         UserTaskRegistered e => e.ActivityInstanceId,
         UserTaskClaimed e => e.ActivityInstanceId,
         UserTaskUnclaimed e => e.ActivityInstanceId,
+        UserTaskRedefined e => e.ActivityInstanceId,
         UserTaskUnregistered e => e.ActivityInstanceId,
         UserTaskFailed e => e.ActivityInstanceId,
         UserTaskCancelled e => e.ActivityInstanceId,
@@ -206,14 +215,19 @@ public sealed class InstanceJournal
         ComplexGatewayJoinStateRemoved e => ($"{e.GatewayActivityId} join removed", "info"),
         ParentInfoSet e => ($"Called by {ShortId(e.ParentInstanceId)} at {e.ParentActivityId}", "info"),
         ChildWorkflowLinked e => ($"{activity} started child instance {ShortId(e.ChildWorkflowInstanceId)}", "info"),
+        CustomTaskClaimReleased e => ($"{activity} released by dispatch {ShortId(e.DispatchId)}", "info"),
         UserTaskRegistered e => ($"{activity} waits for a user{(e.Assignee is null ? "" : $" · assignee {e.Assignee}")}", "info"),
         UserTaskClaimed e => ($"{activity} claimed by {e.UserId}", "info"),
         UserTaskUnclaimed => ($"{activity} unclaimed", "info"),
         UserTaskUnregistered => ($"{activity} user task closed", "info"),
+        UserTaskRedefined => ($"{activity} assignment updated by a migration", "info"),
+        InstanceMigrated e => ($"Migrated from {VersionOf(e.SourceProcessDefinitionId)} to {VersionOf(e.TargetProcessDefinitionId)}"
+            + (e.Mappings.Count == 0 ? "" : " · " + string.Join(", ", e.Mappings.Select(m => $"{m.SourceActivityId} → {m.TargetActivityId}"))), "warning"),
         UserTaskFailed e => ($"{activity} user task failed: [{e.ErrorCode}] {e.ErrorMessage}", "error"),
         UserTaskCancelled e => ($"{activity} user task cancelled{(e.Reason is null ? "" : $": {e.Reason}")}", "warning"),
         EscalationUncaughtRaised e => ($"Escalation {e.EscalationCode} from {e.SourceActivityId} not caught", "warning"),
-        TimerCycleUpdated e => ($"{e.TimerActivityId} timer cycle {(e.RemainingCycle is null ? "finished" : "updated")}", "info"),
+        TimerCycleUpdated { RemainingCycle.Type: not Fleans.Domain.Activities.TimerType.Cycle } e => ($"{e.TimerActivityId} timer fired", "info"),
+        TimerCycleUpdated e => ($"{e.TimerActivityId} timer cycle {(e.RemainingCycle is null || e.RemainingCycle.IsExhaustedCycle() ? "finished" : "updated")}", "info"),
         ConditionalWatcherRegistered e => ($"{activity} watches: {e.ConditionExpression}", "info"),
         ConditionalWatcherFired => ($"{activity} condition fired", "ok"),
         ConditionalWatcherCleared => ($"{activity} condition watcher cleared", "info"),
@@ -232,6 +246,23 @@ public sealed class InstanceJournal
         _ => (evt.GetType().Name, "info")
     };
 
+    /// <summary>
+    /// A claim reads as new, renewed, held until settled, or ignored (another dispatch's lease still
+    /// ran, so Apply kept it), from the entry's holder before and after the event (#818).
+    /// </summary>
+    private static (string Summary, string Kind) DescribeClaim(
+        CustomTaskClaimed claim, string? activity, Guid? holderBefore, Guid? holderAfter)
+    {
+        var dispatch = ShortId(claim.DispatchId);
+        if (holderAfter != claim.DispatchId)
+            return ($"{activity} claim by dispatch {dispatch} ignored: held by {ShortId(holderAfter)}", "warning");
+        if (claim.LeaseUntil is null)
+            return ($"{activity} held by dispatch {dispatch} until settled", "info");
+        return holderBefore == claim.DispatchId
+            ? ($"{activity} claim of dispatch {dispatch} renewed", "info")
+            : ($"{activity} claimed by dispatch {dispatch}", "info");
+    }
+
     private static string Changed(int variableChanges) => variableChanges switch
     {
         0 => "",
@@ -240,4 +271,11 @@ public sealed class InstanceJournal
     };
 
     private static string? ShortId(Guid? id) => id?.ToString()[..8];
+
+    /// <summary>"v2" for <c>{key}:2:{timestamp}</c>; the id itself when it has another shape.</summary>
+    private static string VersionOf(string processDefinitionId)
+    {
+        var parts = processDefinitionId.Split(':');
+        return parts.Length >= 2 && int.TryParse(parts[1], out var version) ? $"v{version}" : processDefinitionId;
+    }
 }

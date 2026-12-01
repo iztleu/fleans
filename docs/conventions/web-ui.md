@@ -14,6 +14,8 @@ The optional **Knowledge tab** (#1025, `Pages/Knowledge*.razor`) reads the same 
 
 Reads that the read model already serves go through `IWorkflowQueryService` (the database), as `ProcessInstance.razor` does. The instance page's **debug mode** (`InstanceDebugger.razor`) reads the instance's journal through the host's `IEventStore` and replays it in the circuit (`InstanceJournal`, see [persistence.md](persistence.md#event-store-journal-snapshots-read-model)), so viewing old steps never activates the grain. The Web host gets the same persistence settings as the silos (`fleans.commonEnv` in the chart), including `ConnectionStrings:fleans-journal`.
 
+**Roles** (#720): every page except Settings, `NotFound`, `Error` and `Security/AccessDenied.razor` (never give that one a role policy — a forbidden user would loop between it and the forbid redirect) carries `@attribute [Authorize(Policy = FleansPolicies.RequireOperator)]`, `RequireDeploy` (the editor) or `RequireAdmin` (the same policies as the API, registered by `AddFleansRolePolicies` in `Fleans.ServiceDefaults/Authorization/`); a new page needs one. Role-gated controls on operator pages render under `@if (isAdmin)` (Workflows' Migrate/Promote/Disable/Enable, the instance page's Migrate, Deployments' Environments/note/Approve/Reject/Retry), `canDeploy` (Workflows' New/Edit, Deployments' Withdraw) and `canDebug` (the instance page's Debug toggle; `?debug=true` is ignored without it) — fields the page sets once in `OnInitializedAsync` with `Security/PolicyCheck.IsAllowedAsync` — not an `AuthorizeView` per control, which re-evaluates the policy for every grid row on every render. Hiding the control is the gate: Blazor Server dispatches events only to rendered handlers. `NavMenu` wraps each link in the policy of its page. A signed-in user without the role gets `Security/AccessDenied.razor` (`Routes.razor`'s `NotAuthorized` for in-circuit navigation, the cookie's `AccessDeniedPath` `/access-denied` for a full request), never another login challenge — that would loop. Roles are read into the cookie at sign-in, so a newly granted role takes effect after signing out and in again (the page says so; Sign out is in the top bar). With auth off the policies allow everyone, and `UseAuthorization` stays in the pipeline because pages carry policy metadata. This guards UI users only: the Web host calls grains directly, so anything else that reaches the Orleans gateway is not checked (grain-level authorization is a follow-up).
+
 **Acting user** (`Services/ActingUser.cs`, scoped per circuit): who requests or reviews a deployment and their groups — the signed-in user and its `Authentication:GroupsClaim` claims with auth on, a name and groups typed once per session with auth off. Reuse it for any other feature that records a user.
 
 ## Orbit look (`wwwroot/css/orbit.css`)
@@ -110,3 +112,33 @@ Initialise a JS widget from `OnAfterRenderAsync` only once the element it target
 ## Cache-bust local Razor host assets
 
 Every `<script>`/`<link>` in `App.razor` (or any other Razor host file) that references an asset under `wwwroot/` MUST use `@Assets["..."]` so the URL carries a content hash. Externally-versioned CDN URLs (e.g. `https://unpkg.com/bpmn-js@17.11.1/...`) are exempt — the path already encodes the version — and so is the Google Fonts stylesheet for Inter / JetBrains Mono (not a local asset; offline, the font stacks fall back to system fonts).
+
+## Starting an instance from Workflows
+
+Start opens a dialog for the selected definition version, with an optional business ID
+and initial variables as a JSON object (default `{}`). Invalid JSON and non-object roots
+are rejected before calling the engine. Variables are deserialized to `ExpandoObject`
+with Newtonsoft.Json using its existing date recognition behavior, avoiding
+`JsonElement` values across Orleans boundaries. ISO date strings may become `DateTime`
+values; the start dialog does not override this engine behavior. `StartWorkflowByProcessDefinitionId`
+passes these variables through the existing start path. While a start is pending the
+dialog cannot be submitted or dismissed again. Failures retain inputs for retry;
+success clears the business ID and closes the dialog. Labels and errors support EN/RU.
+
+E2E Aspire project hosts use an explicit `en-US` default locale (`LANG` / `LC_ALL`)
+so culture-dependent API scalar formatting is reproducible across local machines and CI.
+Web localization tests continue to select their request culture through the culture cookie.
+
+## Migrating instances (#1069)
+
+`Components/Shared/MigrateDialog.razor` moves running instances to another version through
+`IInstanceMigrationService` (grains, not HTTP). Workflows opens it per version row (all running
+instances of that version, a `MaxBatchSize` batch per click with **Migrate next batch** while the
+service returns a continuation token); the instance page opens it for one instance and reloads
+after a successful move so the diagram is the target version's. One request id per opened dialog,
+so a repeated click is a no-op for instances already moved. The mapping grid is a native
+`<select>` per source element (from the preview's `TargetElements`); a row is highlighted while its
+same-id mapping has a problem. Rejection codes and element ids are identifiers and are not
+translated; labels and outcomes have EN/RU resources. Test ids: `workflows-migrate`,
+`instance-migrate`, `migrate-dialog`, `migrate-map-<id>`, `migrate-problem-<id>`,
+`migrate-dry-run`, `migrate-confirm`, `migrate-outcome-<Outcome>`, `migrate-running-count`.

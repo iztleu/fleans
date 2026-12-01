@@ -36,6 +36,11 @@ public static class FleansDiagnostics
         unit: "{deliveries}",
         description: "Activity outcome deliveries the workflow instance rejected: FailActivity itself threw, so the activity stays executing until a redelivery succeeds. Tag 'handler' = script|condition|activation_condition|custom_task.");
 
+    public static readonly Counter<long> InstanceMigrations = Meter.CreateCounter<long>(
+        "fleans.instance.migrations",
+        unit: "{instances}",
+        description: "Instance migrations to another process version (#1069). Tag 'outcome' = migrated|already_migrated|rejected|failed; 'process.definition.key'.");
+
     public static readonly Histogram<double> ActivityDuration = Meter.CreateHistogram<double>(
         "fleans.activity.duration",
         unit: "ms",
@@ -97,6 +102,12 @@ public static class FleansDiagnostics
                 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60, 120, 300
             }
         });
+
+    public static readonly Counter<long> TimerDeliveriesDeferred = Meter.CreateCounter<long>(
+        "fleans.timer.deferred",
+        unit: "{ticks}",
+        description: "Timer reminder ticks not delivered because every timer delivery slot of the silo was busy " +
+                     "(Fleans:Timers:DeliveryConcurrency); the reminder ticks again a minute later.");
     public static readonly Gauge<int> AdmissionLimit = Meter.CreateGauge<int>(
         "fleans.admission.limit",
         unit: "{requests}",
@@ -112,6 +123,12 @@ public static class FleansDiagnostics
     public static void OnAdmissionRejected() => AdmissionRejected.Add(1);
 
     public static void OnWorkflowStarted() => WorkflowsStarted.Add(1);
+
+    /// <summary>One instance migration attempt (#1069); a dry run is not counted.</summary>
+    public static void OnInstanceMigration(string outcome, string? processDefinitionKey) =>
+        InstanceMigrations.Add(1,
+            new KeyValuePair<string, object?>("outcome", outcome),
+            new KeyValuePair<string, object?>("process.definition.key", processDefinitionKey ?? "unknown"));
 
     /// <summary>
     /// Counts the terminal transition and records the process duration. <paramref name="startedAt"/>

@@ -67,6 +67,32 @@ public class InstanceJournalTests
     }
 
     [TestMethod]
+    public void Steps_CustomTaskClaims_ReadAsClaimedRenewedIgnoredAndHeldUntilSettled()
+    {
+        // Arrange — a claim, its renewal, a second dispatch journaled while the lease ran (#845), a deferral.
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        var events = TaskRun(new CustomTaskClaimed(TaskInstance, first, T0.AddSeconds(47)));
+        events.Add(At(new CustomTaskClaimed(TaskInstance, first, T0.AddSeconds(62)), 17));
+        events.Add(At(new CustomTaskClaimed(TaskInstance, second, T0.AddSeconds(63)), 18));
+        events.Add(At(new CustomTaskClaimed(TaskInstance, first, null), 19));
+
+        // Act
+        var journal = new InstanceJournal(events);
+
+        // Assert
+        var claims = journal.Steps.Skip(4).Select(s => s.Summary).ToArray();
+        CollectionAssert.AreEqual(new[]
+        {
+            $"task1 claimed by dispatch {first.ToString()[..8]}",
+            $"task1 claim of dispatch {first.ToString()[..8]} renewed",
+            $"task1 claim by dispatch {second.ToString()[..8]} ignored: held by {first.ToString()[..8]}",
+            $"task1 held by dispatch {first.ToString()[..8]} until settled",
+        }, claims);
+        Assert.AreEqual("warning", journal.Steps[6].Kind);
+    }
+
+    [TestMethod]
     public void Steps_RecordEachVariableValueAddedChangedAndRemoved()
     {
         // Arrange
@@ -177,5 +203,28 @@ public class InstanceJournalTests
         await store.DidNotReceive().ReadSnapshotAsync(Arg.Any<Guid>());
         await store.DidNotReceive().ReadEventsAsync(Arg.Any<Guid>(), Arg.Any<int>());
         Assert.AreEqual(5, journal.Steps.Count);
+    }
+
+    [TestMethod]
+    public void InstanceMigrated_IsAStepNamingBothVersionsAndTheRenames()
+    {
+        // Arrange: the task waits on v1, then the instance moves to v2 where it is renamed.
+        var events = TaskRun(new ActivityExecutionStarted(TaskInstance)).Take(4).ToList();
+        events[0] = At(new WorkflowStarted(InstanceId, "process:1:20261101T000000Z", RootScope), 0);
+        events.Add(At(new InstanceMigrated("process:1:20261101T000000Z", "process:2:20261102T000000Z",
+            [new Fleans.Domain.InstanceMigration.ActivityMapping("task1", "task2")], "req:" + InstanceId), 5));
+
+        // Act
+        var journal = new InstanceJournal(events);
+
+        // Assert
+        var step = journal.Steps[^1];
+        Assert.AreEqual("InstanceMigrated", step.EventType);
+        Assert.AreEqual("Migrated from v1 to v2 · task1 → task2", step.Summary);
+        Assert.AreEqual("warning", step.Kind);
+        var state = journal.StateAt(5);
+        Assert.AreEqual("task2", state.ActiveActivities.Single(a => a.ActivityInstanceId == TaskInstance).ActivityId,
+            "the replayed state carries the new element id");
+        Assert.AreEqual("process:2:20261102T000000Z", state.ProcessDefinitionId);
     }
 }

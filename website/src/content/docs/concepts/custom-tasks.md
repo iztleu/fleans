@@ -94,7 +94,7 @@ You can run any number of worker processes side by side; they process tasks in p
 - Every task is dispatched on its own, so parallel branches and parallel multi-instance tasks of one workflow instance run at the same time and spread across all workers. Tasks run in no particular order relative to each other.
 - Each worker process runs up to `MaxConcurrentTasks` tasks at once (32 by default). Fleans has no limit per task type across workers: if the system your handler calls has a rate limit, enforce it in the handler.
 - Before offering a task, the engine reads the activity's variables, and gets them only while that activity instance is still active. A redelivered or duplicate task for an activity that already completed or failed is skipped (logged as EventId 14508), so a finished task is never executed again.
-- **Handlers must be idempotent, because a task can still run more than once**: when its worker disconnects or crashes mid-run; when it reports nothing within the execution timeout; when it succeeded but the engine failed to record that for an infrastructure reason; and, rarely, during a cluster membership change. Honour the `CancellationToken`, and use `context.ActivityInstanceId`, which stays the same across deliveries, as an idempotency key for external calls (the REST Caller plugin does this when you set its `idempotencyKeyHeader` input).
+- **Handlers must be idempotent, because a task can still run more than once**: when its worker disconnects or crashes mid-run; when it reports nothing within the execution timeout; when it succeeded but the engine failed to record that for an infrastructure reason; and, rarely, during a cluster membership change. Honour the `CancellationToken`, and use `context.ActivityInstanceId`, which stays the same across deliveries, as an idempotency key for external calls (the REST Caller plugin sends it as `Idempotency-Key` by default on POST, PUT, PATCH and DELETE; its `idempotencyKeyHeader` input renames the header or turns it off with `none`).
 
 ## Catalog & liveness
 
@@ -120,7 +120,7 @@ services.AddExternalTaskHandler<ChargeHandler>(
 ```
 
 - **Deployment is where it's enforced.** A deployment that references a private task type from a process not on its allow-list is rejected with an error naming the process and the type. That covers direct deploys, the editor and deployment requests. A request is rejected when submitted, and if the process loses access before approval, the approved request records the deploy error and can be retried.
-- **Only new deployments are affected.** Allow-list changes don't touch running instances, and versions already deployed can still start new instances. To stop those, [disable the process](/fleans/reference/api/).
+- **Only new deployments are affected.** Allow-list changes don't touch running instances, and versions already deployed can still start new instances. To stop those, [disable the process](/fleans/reference/api/#disabling-and-enabling-a-process).
 - **Managing the allow-list.** Use **Edit** in the *Allowed processes* column of the *Custom Tasks* page, or [`PUT /custom-tasks/{taskType}/allowed-processes`](/fleans/reference/api/). The list the worker declares applies until the first edit. After that the stored list wins, and later worker restarts don't change it.
 - **The editor hides what a process can't use.** A private task type appears in the picker, and in what the AI assistant is told about, only for an allowed process. A task that already uses a type its process can't use shows a warning.
 - **The restriction outlives the worker.** When every worker of a private type is gone, the type stays on the *Custom Tasks* page with no workers, its allow-list stays editable, and deployments are still checked. The editor doesn't offer it until a worker returns.
@@ -148,7 +148,7 @@ your own worker. Each plugin's parameters, failure codes and examples are in its
 
 ## Cancellation
 
-Handlers receive a `CancellationToken` that fires when the engine stops waiting for the task (execution timeout, engine shutdown), the worker loses its connection, or the host stops. An `OperationCanceledException` from it is **not** a failure: the worker reports nothing and the task is delivered again. Thread the token through long-running I/O (`HttpClient.SendAsync(request, ct)`, `Task.Delay(timeout, ct)`).
+Handlers receive a `CancellationToken` that fires when the engine stops waiting for the task (execution timeout, engine shutdown), the worker loses its connection, or the host stops. It also fires when the process cancels the activity: an interrupting boundary event fires on it, an interrupting event sub-process starts, a terminate end event ends its scope, or the instance is cancelled. An `OperationCanceledException` from it is **not** a failure: the worker reports nothing, and the task is delivered again unless the activity was cancelled. Thread the token through long-running I/O (`HttpClient.SendAsync(request, ct)`, `Task.Delay(timeout, ct)`).
 
 A handler that ignores the token keeps running in the worker process. Its late report is dropped, but its side effects still happen, possibly next to a second run elsewhere. Another reason to key them by `ActivityInstanceId`.
 

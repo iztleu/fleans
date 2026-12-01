@@ -50,8 +50,72 @@ How the reminder service works (Orleans 10.4, checked against the source):
 A dedicated database (`ConnectionStrings:fleans-reminders`) keeps the periodic range reads off
 the journal / read-model database. It can live on the same Postgres server or its own.
 `tests/load/scripts/timers-1m.js` (`timers-1m`, see `tests/load/README.md`) measures timer lag at
-1 M timers due in one minute; if it fails (p99 > 2 s), the roadmap's step 2 — sharded timer
-scheduler grains — replaces per-timer reminders.
+1 M timers due in one minute. The 2026-11-12 laptop run (fleans-load-results
+`timers-1m-2026-11-12/`) passed at 10 000 per minute and failed at 60 000 and at a full million (829 486 armed, none fired). The cause was the fire
+burst, not the reminder store: Orleans fires every due reminder at once, each fire reactivates a
+`WorkflowInstance`, and past the silos' capacity membership declared Core silos dead. #1066 bounds
+timer delivery per silo — see [Bounded timer delivery](#bounded-timer-delivery-1066).
+
+## Bounded timer delivery (#1066)
+
+Orleans fires every due reminder at once and nothing in Orleans limits how many `ReceiveReminder`
+calls run concurrently. Each timer delivery reactivates its `WorkflowInstance` (snapshot read,
+append, projection), so a burst above the cluster's fire rate used to run all at once until the
+Core silos filled their memory and were declared dead.
+
+`TimerCallbackGrain.ReceiveReminder` takes a slot of the silo-wide `TimerDeliveryLimiter`
+(`Fleans:Timers:DeliveryConcurrency`, default 64 per silo) around `HandleTimerFired`. The slot is
+taken on the timer grain's silo, while the instance it reactivates may live on any Core silo, so
+the bound holds cluster-wide (about silos × the value), not as a cap on one silo's instance work:
+
+- **No free slot → the tick is skipped, not queued.** The grain returns at once and leaves the
+  reminder registered; its 1-minute period (the same retry a failed delivery uses) ticks again.
+  Debug log 10006 and the `fleans.timer.deferred` counter record each skip; Warning 10007 says the
+  silo's slots are saturated, at most once a minute per silo (a 60 000-timer burst would otherwise
+  write tens of thousands of Warnings while the silos are already busy). The timer's
+  `fleans.timer.lag` includes the minutes it waited. A burst above capacity becomes lag in
+  1-minute steps; below capacity no tick is skipped.
+- **No ordering among deferred ticks.** Every minute the waiting ticks compete again for free slots;
+  a tick deferred before has no priority over one that just fell due. A one-off burst drains in a
+  few minutes (max lag 360 s at 60 000), but under sustained overload one timer's lag has no upper
+  bound — watch `fleans.timer.deferred` and raise capacity rather than relying on the bound.
+- **Why not wait for a slot.** The grain is non-reentrant. A tick parked on a semaphore holds the
+  activation, so an instance's `Cancel()` (a boundary timer whose task completed) queues behind it,
+  and when the slot frees the tick calls `HandleTimerFired` on the instance that is blocked in that
+  `Cancel()` — a call cycle broken only by the 30 s response timeout. The reminder service's call
+  itself also times out after 30 s (Orleans 10.4 does not cancel the callee), so a long wait would
+  only turn into a logged failure.
+- **A failing delivery is retried for a day, then dropped (#854).** A delivery that throws (an
+  instance that can no longer activate, say) is retried every minute. The first failure (Warning
+  10009) replaces the `timer-callback` reminder with `timer-callback-retry:{ticks}`, so the retry
+  reminder's `FirstTickTime` dates the failures — time the tick spent deferred or lagging before it
+  first failed doesn't count. Once the retries have failed for longer than
+  `TimerCallbackGrain.GiveUpAfter` (1 day), Error 10008 is logged and the reminder is removed
+  instead of ticking forever.
+- **A repeated tick fires a timer once (#1137).** `TimerCallbackGrain` passes the tick's due time
+  to `HandleTimerFired`: the reminder's `FirstTickTime`, or for a retry the due time of the tick
+  that failed, which the retry reminder carries in its name (`timer-callback-retry:{ticks}`;
+  `Cancel` removes every `timer-callback*` reminder of the grain). The instance records the due
+  time of each non-interrupting timer fire, so a tick that comes again after a lost reply or a
+  failed unregister fires nothing; for a cycle it only returns the next repetition's interval to
+  re-arm. Details: `docs/conventions/invariants.md` (stream-redelivery guard 6).
+- **Timer start events are idempotent per tick (#751).** `TimerStartEventSchedulerGrain` saves the
+  id of the instance a tick starts before starting it, so a tick redelivered after a crash starts
+  the same instance again (a no-op) rather than a second one. A tick for a process that is
+  disabled, or whose latest version has no timer start event, starts nothing and removes the
+  reminder (#854).
+- **The slot is released before the reminder bookkeeping** (unregister / cycle re-register):
+  it bounds instance work, not reminder-table writes.
+- **The grain deactivates when it has nothing pending** (after `Activate`, `Cancel` and every
+  tick — delivered, deferred or failed). It holds no state and the reminder reactivates it, so
+  armed or deferred timers do not keep an activation each for Orleans' 15-minute idle collection.
+
+Measured with `timers-1m` (tests/load/README.md § 5): at 60 000 timers due within one minute
+the unbounded build lost Core silos to out-of-memory 8 times; bounded at 64 per silo every timer fired
+within ~6.5 minutes and no silo was lost. 32 drained slower, 128 barely faster with more memory.
+
+The per-silo bound is the roadmap's step 2 option measured first; the scheduler shards (P grains
+with one reminder each) are needed only if it does not hold.
 
 ## Postgres reminders schema
 
@@ -148,10 +212,10 @@ are dropped on every restart today) — no additional remediation required.
 `TimerCallbackGrain.Activate` calls `RegisterOrUpdateReminder(name, dueTime,
 TimeSpan.FromMinutes(1))`. The 1-minute second argument is Orleans's
 **required minimum reminder period** (not a bug). The grain unregisters
-itself in `ReceiveReminder` (see `TimerCallbackGrain.cs:44, :66`) after the
-first fire, so the period never recurs in practice for non-cycle timers.
+itself in `ReceiveReminder` after the first delivered fire, so for non-cycle timers the period
+recurs only when a delivery failed or was deferred for want of a delivery slot (see above).
 For cycle timers, the grain re-registers explicitly with the next cycle
-due time (`TimerCallbackGrain.cs:79`).
+due time.
 
 ## Aspire dev experience
 

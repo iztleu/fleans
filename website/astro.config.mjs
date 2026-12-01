@@ -71,6 +71,7 @@ export default defineConfig({
             { label: 'What is BPMN?', slug: 'concepts/bpmn-overview' },
             { label: 'BPMN Support', slug: 'concepts/bpmn-support' },
             { label: 'Custom Tasks', slug: 'concepts/custom-tasks' },
+            { label: 'Glossary', slug: 'concepts/glossary' },
           ],
         },
         {
@@ -83,6 +84,7 @@ export default defineConfig({
             { label: 'Service Tasks', slug: 'guides/service-tasks' },
             { label: 'External Workers (gRPC)', slug: 'guides/external-workers' },
             { label: 'User Tasks', slug: 'guides/user-tasks' },
+            { label: 'Gateways, Timers and Signals', slug: 'guides/gateways-and-conditions' },
             { label: 'Call Activities and Sub-Processes', slug: 'guides/call-activities-and-subprocesses' },
             { label: 'Variables and Scope', slug: 'guides/variables-and-scope' },
             { label: 'Error Handling', slug: 'guides/error-handling' },
@@ -99,6 +101,7 @@ export default defineConfig({
             { label: 'Interface Language', slug: 'guides/language' },
             { label: 'Interface Theme', slug: 'guides/theme' },
             { label: 'Deploy Approvals and Environments', slug: 'guides/deployments' },
+            { label: 'Instance Migration', slug: 'guides/instance-migration' },
           ],
         },
         {
@@ -107,6 +110,7 @@ export default defineConfig({
             { label: 'Writing Custom Tasks', slug: 'guides/writing-custom-tasks' },
             { label: 'Hosting Workers', slug: 'guides/custom-worker-host' },
             { label: 'Migrating Camunda 7 External Tasks', slug: 'guides/camunda-external-tasks' },
+            { label: 'JavaScript Script Tasks', slug: 'guides/javascript-script-tasks' },
           ],
         },
         {
@@ -116,7 +120,9 @@ export default defineConfig({
             { label: 'Recommended for scale', slug: 'guides/topology-scalable' },
             { label: 'Docker Compose', slug: 'guides/self-host-docker-compose' },
             { label: 'Helm Chart', slug: 'guides/self-host-helm' },
+            { label: 'Backup and restore', slug: 'guides/backup-restore' },
             { label: 'Configuring observability', slug: 'guides/configuring-observability' },
+            { label: 'Upgrading', slug: 'guides/upgrading' },
           ],
         },
         {

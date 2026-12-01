@@ -64,7 +64,7 @@ public partial class WorkflowInstance
     [LoggerMessage(EventId = 1018, Level = LogLevel.Information, Message = "Timer reminder fired for activity {TimerActivityId}")]
     private partial void LogTimerReminderFired(string timerActivityId);
 
-    [LoggerMessage(EventId = 3034, Level = LogLevel.Warning, Message = "Timer fire for activity {TimerActivityId} arrived after host instance {HostActivityInstanceId} was resolved; ignored late fire.")]
+    [LoggerMessage(EventId = 3034, Level = LogLevel.Warning, Message = "Timer fire for activity {TimerActivityId} on host instance {HostActivityInstanceId} is stale (the host was resolved, or the timer already fired for it and is spent); ignored.")]
     private partial void LogTimerFiredAfterActivityResolved(string timerActivityId, Guid hostActivityInstanceId);
 
     [LoggerMessage(EventId = 1024, Level = LogLevel.Debug, Message = "Stale timer ignored for activity {TimerActivityId} — activity no longer active")]
@@ -149,8 +149,8 @@ public partial class WorkflowInstance
         Message = "Gateway fork state removed: forkInstanceId={ForkInstanceId}")]
     private partial void LogGatewayForkStateRemoved(Guid forkInstanceId);
 
-    [LoggerMessage(EventId = 1052, Level = LogLevel.Warning,
-        Message = "Stale message delivery ignored for activityId='{ActivityId}', hostActivityInstanceId={HostActivityInstanceId} — activity already completed")]
+    [LoggerMessage(EventId = 1052, Level = LogLevel.Debug,
+        Message = "Message delivery not consumed for activityId='{ActivityId}', hostActivityInstanceId={HostActivityInstanceId}: the catch is no longer waiting (completed, cancelled, or its interrupting event sub-process is already running)")]
     private partial void LogStaleMessageDeliveryIgnored(string activityId, Guid hostActivityInstanceId);
 
     [LoggerMessage(EventId = 3007, Level = LogLevel.Information, Message = "Workflow started: InstanceId={InstanceId}, BusinessId={BusinessId}")]
@@ -244,6 +244,14 @@ public partial class WorkflowInstance
         Message = "User task registered: ActivityInstanceId={ActivityInstanceId}, Assignee={Assignee}")]
     private partial void LogUserTaskRegistered(Guid activityInstanceId, string? assignee);
 
+    [LoggerMessage(EventId = 3037, Level = LogLevel.Debug,
+        Message = "Custom task claimed: ActivityInstanceId={ActivityInstanceId}, DispatchId={DispatchId}, LeaseUntil={LeaseUntil}")]
+    private partial void LogCustomTaskClaimed(Guid activityInstanceId, Guid dispatchId, DateTimeOffset? leaseUntil);
+
+    [LoggerMessage(EventId = 3038, Level = LogLevel.Debug,
+        Message = "Custom task claim released: ActivityInstanceId={ActivityInstanceId}, DispatchId={DispatchId}")]
+    private partial void LogCustomTaskClaimReleased(Guid activityInstanceId, Guid dispatchId);
+
     [LoggerMessage(EventId = 3025, Level = LogLevel.Information,
         Message = "User task claimed: ActivityInstanceId={ActivityInstanceId}, UserId={UserId}")]
     private partial void LogUserTaskClaimed(Guid activityInstanceId, string userId);
@@ -318,7 +326,7 @@ public partial class WorkflowInstance
     private partial void LogWorkflowCancelled(string reason);
 
     [LoggerMessage(EventId = 1120, Level = LogLevel.Error,
-        Message = "Workflow failed: unhandled failure of activity {FailedActivityId} ({FailedActivityInstanceId}) left no active activities. ErrorCode={ErrorCode}, ErrorMessage={ErrorMessage}")]
+        Message = "Workflow failed at {FailedActivityId} ({FailedActivityInstanceId}; the instance id when a root event sub-process listener failed to register). ErrorCode={ErrorCode}, ErrorMessage={ErrorMessage}")]
     private partial void LogWorkflowFailed(string failedActivityId, Guid failedActivityInstanceId, string errorCode, string errorMessage);
 
     [LoggerMessage(EventId = 3031, Level = LogLevel.Warning,
@@ -516,6 +524,18 @@ public partial class WorkflowInstance
         Message = "Loading the process definition for a state snapshot failed; condition text is left empty")]
     private partial void LogStateSnapshotDefinitionUnavailable(Exception exception);
 
+    [LoggerMessage(EventId = 1175, Level = LogLevel.Debug,
+        Message = "Child start journaled; its execution runs in a turn of its own (parent {ParentInstanceId}, call activity {ParentActivityId})")]
+    private partial void LogChildStartDeferred(Guid parentInstanceId, string parentActivityId);
+
+    [LoggerMessage(EventId = 1176, Level = LogLevel.Debug,
+        Message = "Running the deferred child start")]
+    private partial void LogChildStartRunning();
+
+    [LoggerMessage(EventId = 1177, Level = LogLevel.Error,
+        Message = "Deferred child start failed; reporting the child as failed to its parent")]
+    private partial void LogChildStartRunFailed(Exception exception);
+
     [LoggerMessage(EventId = 1147, Level = LogLevel.Information,
         Message = "Start ignored: the instance is already started from process definition {ProcessDefinitionId}")]
     private partial void LogDuplicateStartIgnored(string? processDefinitionId);
@@ -539,7 +559,7 @@ public partial class WorkflowInstance
     private partial void LogCustomTaskPublishFailed(Exception ex, string activityId, string taskType);
 
     [LoggerMessage(EventId = 1162, Level = LogLevel.Error,
-        Message = "Completion condition {Condition} of multi-instance activity {HostActivityId} failed; the iterations carry on")]
+        Message = "Completion condition {Condition} of multi-instance activity {HostActivityId} failed; the activity fails")]
     private partial void LogCompletionConditionEvaluationFailed(Exception ex, string hostActivityId, string condition);
 
     [LoggerMessage(EventId = 1163, Level = LogLevel.Debug,
@@ -573,4 +593,30 @@ public partial class WorkflowInstance
     [LoggerMessage(EventId = 1149, Level = LogLevel.Warning,
         Message = "Completion of activity {ActivityId} ignored: instance {ActivityInstanceId} was already finished and pruned")]
     private partial void LogStaleCompletionOfPrunedEntry(string activityId, Guid activityInstanceId);
+
+    // ── Instance migration (#1069): 1170–1175 ──
+
+    [LoggerMessage(EventId = 1170, Level = LogLevel.Information,
+        Message = "Migrating instance from {SourceProcessDefinitionId} to {TargetProcessDefinitionId} (migration {MigrationId}, {MappingCount} explicit mappings, update event triggers: {UpdateEventTriggers})")]
+    private partial void LogMigrationStarted(string? sourceProcessDefinitionId, string targetProcessDefinitionId, string migrationId, int mappingCount, bool updateEventTriggers);
+
+    [LoggerMessage(EventId = 1171, Level = LogLevel.Information,
+        Message = "Instance migrated from {SourceProcessDefinitionId} to {TargetProcessDefinitionId} (migration {MigrationId}, {RenameCount} renamed elements)")]
+    private partial void LogInstanceMigrated(string sourceProcessDefinitionId, string targetProcessDefinitionId, string migrationId, int renameCount);
+
+    [LoggerMessage(EventId = 1172, Level = LogLevel.Warning,
+        Message = "Migration {MigrationId} to {TargetProcessDefinitionId} rejected: {RejectionCodes}")]
+    private partial void LogMigrationRejected(string migrationId, string targetProcessDefinitionId, string rejectionCodes);
+
+    [LoggerMessage(EventId = 1173, Level = LogLevel.Information,
+        Message = "Migration {MigrationId} to {TargetProcessDefinitionId} ignored: already applied")]
+    private partial void LogMigrationRepeated(string migrationId, string targetProcessDefinitionId);
+
+    [LoggerMessage(EventId = 1174, Level = LogLevel.Information,
+        Message = "User task {ActivityInstanceId} takes the assignment of the migrated version (assignee {Assignee})")]
+    private partial void LogUserTaskRedefined(Guid activityInstanceId, string? assignee);
+
+    [LoggerMessage(EventId = 1178, Level = LogLevel.Information,
+        Message = "Cancelled by the parent instance: {Reason}")]
+    private partial void LogCancelFromParent(string reason);
 }

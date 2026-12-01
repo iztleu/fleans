@@ -84,7 +84,7 @@ CPU is split by `cpu_shares` weights, not `cpus` caps: when the host is contende
 bash tests/load/build-images.sh        # fleans-api / fleans-worker / fleans-external-worker (tag :loadtest, TAG=… to override) + fleans-citus:12.1
 ```
 
-The script runs `dotnet publish` and builds each image on `mcr.microsoft.com/dotnet/aspnet:10.0`.
+The script runs `dotnet publish` and builds each image on `mcr.microsoft.com/dotnet/aspnet:11.0`.
 
 ### Start
 
@@ -243,6 +243,43 @@ reminders, add a `redis` service and set `Fleans__Reminders__Provider=Redis` plu
 
 Publish the numbers (hardware, counts, lag p50/p99/max, reminders-Postgres CPU) in
 [fleans-load-results](https://github.com/nightBaker/fleans-load-results) and on the website's load-testing page.
+
+Laptop run, 2026-11-12 (`main` @ `9789859c`, report `timers-1m-2026-11-12/` in fleans-load-results):
+
+| Requested / armed | Fired | Lag p50 / p99 / max | Cluster |
+|---|---:|---|---|
+| 10 000 / 9 923 (`K6_TIMERS_RATE=200`) | 9 923 | 0.030 / 0.148 / 0.352 s | healthy — **pass** |
+| 60 000 / 59 464 (`K6_TIMERS_RATE=300`) | 20 132 after 4 min | 22 / 225 / 268 s | 1 Core silo declared dead |
+| 1 000 000 / 160 951 (default rate) | 1 012, then stalled | 2.0 / 12.3 / 13.3 s | 2 Core silos + Worker declared dead |
+| 1 000 000 / 829 486 (`K6_TIMERS_RATE=300`, 56 min) | 0 after 8 min | — | silos alive but GC-bound at 1 GB (stalls up to 42 s) |
+
+At the default 2 000/s, admission control answers ~84 % of starts with 429 on a laptop (~320
+accepted/s), so a full million needs `K6_TIMERS_RATE=300` and ~56 minutes of arming (17 % still answered 429). The reminders
+database and the GrainHash index were not the limit (reminders-Postgres ≤ 1 core on average; a
+pending reminder ≈ 250 B of silo heap). A due burst above the stack's fire rate (~170–340/s) is,
+because nothing bounds concurrent timer deliveries: #1066.
+
+**Bounded timer delivery (#1066).** Each Core silo now delivers at most
+`Fleans:Timers:DeliveryConcurrency` due timers at a time (default 64; this stack passes
+`FLEANS_TIMER_DELIVERY_CONCURRENCY`). A tick past the bound is skipped and the timer's reminder ticks
+again a minute later, so an overload shows as lag in whole minutes instead of dead silos. Run on
+2026-11-19, a 4-vCPU / 15 GB Linux VM (Docker without a VM layer, Citus from the `citusdata/citus:12.1`
+image), `K6_TIMERS_RATE=120` for the 60 000 rows (report `timers-1m-bounded-2026-11-19/` in
+fleans-load-results):
+
+| Build, `DeliveryConcurrency` | Requested / armed | All fired after the due minute | Lag p50 / p99 / max | Core silos |
+|---|---|---:|---|---|
+| `main` (unbounded) | 60 000 / 59 099 | ~15 min | 430 / 900 / 907 s | 8 declared dead, 8 OOM restarts at 1 GB |
+| bounded, 32 | 60 000 / 57 230 | ~10.5 min | 240 / 540 / 600 s | healthy, ≤ 540 MB |
+| bounded, **64** (default) | 60 000 / 58 802 | ~6.5 min | 120 / 300 / 360 s | healthy, ≤ 660 MB |
+| bounded, 128 | 60 000 / 58 670 | ~6 min | 61 / 360 / 360 s | healthy, ≤ 720 MB |
+| bounded, **64** (default) | 10 000 / 9 471 (`K6_TIMERS_RATE=100`) | < 30 s | 0.10 / 0.47 / 2.3 s | healthy — **pass** |
+
+On this VM `main` also survived 20 000 due within a minute (lag p99 20 s): its fire rate is higher
+than the laptop's Docker VM, so its failure point moved up, not away. Past 64 per silo the drain
+time barely improves while memory keeps growing. The fixture fires all instances of one key in the
+same second, so each second's slots fill at once and the rest wait a minute; timers spread over the
+second should drain faster (not measured).
 
 ### 6. `signal-fanout`: one signal to many waiting instances
 

@@ -28,7 +28,7 @@ Fleans gives you three ways to back a `<bpmn:serviceTask>`:
 ## Prerequisites
 
 - A running Fleans engine — follow [Self-host with Docker Compose](/fleans/guides/self-host-docker-compose/) first. The rest of this tutorial assumes the bundle is unzipped and you've done `docker compose up -d` at least once.
-- .NET 10 SDK on your workstation.
+- .NET 11 SDK on your workstation.
 - Docker daemon running locally. `dotnet publish /t:PublishContainer` pushes the image straight to the daemon — no Dockerfile, no remote registry needed for the tutorial.
 
 ## What you'll build
@@ -59,10 +59,10 @@ Your handler reads `name` (`String`) and `excitement` (`Boolean`), and returns `
 ## Step 1 — Create the worker project
 
 ```bash
-dotnet new worker -o my-worker -n MyWorker -f net10.0
+dotnet new worker -o my-worker -n MyWorker -f net11.0
 cd my-worker
 rm Worker.cs
-dotnet add package Fleans.ExternalTasks.Sdk --version 0.12.0
+dotnet add package Fleans.ExternalTasks.Sdk --version 0.15.0
 ```
 
 **Pin rule.** Use the same `<X.Y.Z>` as the engine images you pulled when you start. Workers talk to the engine over a versioned protocol, so you don't have to rebuild them with every engine release.
@@ -115,7 +115,7 @@ public sealed partial class HelloWorldHandler(ILogger<HelloWorldHandler> logger)
 Things worth noticing:
 
 - **Your handler must be idempotent.** Delivery is at-least-once: if a worker disconnects, crashes or runs past the execution timeout, the task is delivered again, possibly to another worker. `context.ActivityInstanceId` stays the same across deliveries, so use it as the idempotency key for external side effects. `HelloWorldHandler` has none, so a re-run is harmless.
-- **Honour the `CancellationToken`** by passing it to your I/O. It fires when the engine stops waiting, the connection drops, or the host stops. A resulting `OperationCanceledException` is not a failure: the task is delivered again.
+- **Honour the `CancellationToken`** by passing it to your I/O. It fires when the engine stops waiting, the process cancels the activity (for example an interrupting boundary timer), the connection drops, or the host stops. A resulting `OperationCanceledException` is not a failure: the task is delivered again, unless the activity was cancelled.
 - The result crosses the wire as JSON, so values must be JSON-serializable. The `__response` key is what output mappings read by convention; put whatever shape you like under it.
 - `context` also carries `WorkflowInstanceId`, `ActivityId`, `TaskType` and `BusinessId`, the instance's [business id](/fleans/reference/api/#business-id), or `null` when it was started without one.
 - **A new handler instance per task.** It is resolved from a fresh DI scope, so keep per-task state in locals, and shared clients (an `HttpClient`, a connection pool) in DI as singletons.
@@ -290,7 +290,7 @@ The variable projection includes `greeting: "Hello, alice!!"`. Tail your worker'
 
 **The task type doesn't appear in the catalog.**
 
-Check the worker's log. It retries on a failed connection, so a wrong `EngineUrl` shows up as repeated connection errors, not a crash. A `401` means the API has authentication on: set `Fleans__ExternalTaskWorker__AccessToken`. A registration the engine refuses (for example a public task with allowed processes) is logged and retried.
+Check the worker's log. It retries on a failed connection, so a wrong `EngineUrl` shows up as repeated connection errors, not a crash. A `401` means the API has authentication on: set `Fleans__ExternalTaskWorker__AccessToken`. A `403` means that token has no `operator` or `admin` [role](/fleans/reference/authorization/). A registration the engine refuses (for example a public task with allowed processes) is logged and retried.
 
 **`<serviceTask type="hello">` deploys but the activity stays active.**
 

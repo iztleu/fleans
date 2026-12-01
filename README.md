@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://github.com/nightBaker/fleans/actions/workflows/dotnet.yml"><img src="https://github.com/nightBaker/fleans/actions/workflows/dotnet.yml/badge.svg?branch=main" alt="Build"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-PolyForm--IU--1.0-blue.svg" alt="License: PolyForm Internal Use 1.0"></a>
-  <img src="https://img.shields.io/badge/.NET-10-512BD4" alt=".NET 10">
+  <img src="https://img.shields.io/badge/.NET-11-512BD4" alt=".NET 11">
   <a href="https://www.nuget.org/packages/Fleans.ExternalTasks.Sdk"><img src="https://img.shields.io/nuget/v/Fleans.ExternalTasks.Sdk?label=nuget" alt="NuGet"></a>
   <a href="https://github.com/nightBaker/fleans/stargazers"><img src="https://img.shields.io/github/stars/nightBaker/fleans?style=social" alt="GitHub stars"></a>
   <a href="https://nightbaker.github.io/fleans/"><img src="https://img.shields.io/badge/docs-website-1e90ff" alt="Docs"></a>
@@ -31,7 +31,7 @@ Fleans is a **distributed BPMN 2.0 workflow engine** for .NET. Model business pr
 
 ## Get running in 60 seconds
 
-**Prerequisites:** .NET 10 SDK + Docker (Aspire boots a Redis container).
+**Prerequisites:** .NET 11 SDK + Docker (Aspire boots a Redis container).
 
 ```bash
 git clone https://github.com/nightBaker/fleans.git
@@ -50,6 +50,7 @@ For **production deployments** (Docker Compose, Kubernetes/Helm, bare VM), follo
 | **BPMN-native** | Deploy raw BPMN 2.0 XML straight from Camunda Modeler or the built-in editor. Coverage includes start/end events (timer, message, signal, error), exclusive / parallel / event-based gateways, script tasks, call activities, sub-processes, boundary events, and compensation. |
 | **Built on Orleans** | Each running workflow is a virtual actor (grain). Single-threaded execution, persistent state, automatic placement — and the cluster scales horizontally by adding silos. When a silo fails, its instances resume on the others ([measured failover](https://nightbaker.github.io/fleans/reference/high-availability/)). |
 | **Durable by design** | `WorkflowInstance` is event-sourced (`JournaledGrain` + CQRS read projections). Crashes mid-step recover from the journal, not a half-written row. |
+| **Instance migration** | Move running instances to a newer version of their process — they keep their id, variables, history and waits. Validated per instance with a dry run, one journaled event per instance, safe to retry; from the REST API or the admin UI ([guide](https://nightbaker.github.io/fleans/guides/instance-migration/)). |
 | **Plugin model for custom tasks** | Every custom task runs on a worker that connects to the API over gRPC and joins no cluster: derive from `ExternalTaskHandler` (`Fleans.ExternalTasks.Sdk`, no Orleans dependency), or generate a client in any language from the proto. No engine recompile. Ready-made plugins (REST caller, Camunda 7 external tasks) live in [fleans-plugins](https://github.com/nightBaker/fleans-plugins). |
 | **AI assistant in the editor (opt-in)** | Point `Fleans:Assistant:Endpoint` at any [AG-UI](https://docs.ag-ui.com) agent following the Fleans conventions (`Fleans.Assistant.Contracts`) and the editor gets a chat that generates or edits diagrams. Every proposal is checked by the engine's BPMN converter before it is offered; nothing deploys without a human. A backend with a knowledge index also adds a read-only **Knowledge** tab to browse and search what is indexed. |
 | **Aspire-first dev loop** | One command boots Api + Web + Redis with the Aspire dashboard, live logs, distributed tracing, and the Orleans Dashboard. No docker-compose juggling during development. |

@@ -34,6 +34,13 @@ public class GrpcExternalTaskWorkerTests : WorkflowTestBase
     // ExternalTaskDispatcherGrain.LogSkippedInactiveActivity — the positive signal that a duplicate was handled.
     private const int SkippedInactiveActivityEventId = 14508;
 
+    // ExternalTaskDispatcherGrain.LogCancelledByEngine — the engine, not a claim renewal, stopped the dispatch (#786).
+    private const int CancelledByEngineEventId = 14519;
+
+    // A rethrown delivery comes back within about 2 s on the test silo (measured): a cancelled
+    // task that is redelivered shows up as a skipped inactive activity inside this window.
+    private static readonly TimeSpan RedeliveryWindow = TimeSpan.FromSeconds(4);
+
     private GrpcExternalTaskWorkers _workers = null!;
 
     [TestInitialize]
@@ -158,6 +165,64 @@ public class GrpcExternalTaskWorkerTests : WorkflowTestBase
         var snapshot = await WaitForCondition(instance.GetPrimaryKey(), s => s.IsCompleted);
         Assert.IsFalse(snapshot.IsFailed);
         CollectionAssert.Contains(snapshot.CompletedActivityIds, "ct1");
+    }
+
+    [TestMethod]
+    public async Task Interrupting_boundary_timer_cancels_the_running_handler_token()
+    {
+        // Arrange — #786: the gate holds the run until the boundary timer interrupts the task.
+        await StartWorkerAsync("worker-a", s => s.AddExternalTaskHandler<GatedHandler>("grpc-interrupted"));
+        await WaitForCatalogWorkers("grpc-interrupted", "worker-a");
+        var workflow = BoundaryTimerWorkflow("grpc-interrupted", "grpc-interrupted");
+        var instance = Cluster.GrainFactory.GetGrain<IWorkflowInstanceGrain>(Guid.NewGuid());
+        await instance.StartWorkflow(workflow);
+        await TestHandlers.WaitForExecutions(1);
+        var taskId = TestHandlers.Executions.Single().Context.ActivityInstanceId;
+        CapturedLogEvents.Clear();
+
+        // Act
+        await instance.HandleTimerFired("timeout", taskId);
+
+        // Assert — the handler's token fired, and the instance took the timeout path.
+        await TestHandlers.WaitForCancellations(1);
+        await CapturedLogEvents.WaitFor<ExternalTaskDispatcherGrain>(CancelledByEngineEventId, 1);
+        var snapshot = await WaitForCondition(instance.GetPrimaryKey(), s => s.IsCompleted);
+        Assert.IsFalse(snapshot.IsFailed);
+        Assert.IsTrue(snapshot.CompletedActivities.Single(a => a.ActivityId == "ct1").IsCancelled);
+        CollectionAssert.Contains(snapshot.CompletedActivityIds, "timeoutEnd");
+        CollectionAssert.DoesNotContain(snapshot.CompletedActivityIds, "end");
+        await WaitForDispatcherFreed(taskId);
+        await Task.Delay(RedeliveryWindow);
+        Assert.AreEqual(1, TestHandlers.Executions.Count, "A cancelled task is not delivered again.");
+        Assert.AreEqual(0, CapturedLogEvents.Count<ExternalTaskDispatcherGrain>(SkippedInactiveActivityEventId),
+            "The cancelled delivery acked its event instead of leaving it to a redelivery.");
+    }
+
+    [TestMethod]
+    public async Task Cancelling_the_instance_cancels_the_running_handler_token()
+    {
+        // Arrange
+        await StartWorkerAsync("worker-a", s => s.AddExternalTaskHandler<GatedHandler>("grpc-instance-cancelled"));
+        await WaitForCatalogWorkers("grpc-instance-cancelled", "worker-a");
+        var instance = Cluster.GrainFactory.GetGrain<IWorkflowInstanceGrain>(Guid.NewGuid());
+        await instance.StartWorkflow(SingleCustomTaskWorkflow("grpc-instance-cancelled", "grpc-instance-cancelled"));
+        await TestHandlers.WaitForExecutions(1);
+        var taskId = TestHandlers.Executions.Single().Context.ActivityInstanceId;
+        CapturedLogEvents.Clear();
+
+        // Act
+        await instance.CancelFromParent("cancelled by test");
+
+        // Assert
+        await TestHandlers.WaitForCancellations(1);
+        await CapturedLogEvents.WaitFor<ExternalTaskDispatcherGrain>(CancelledByEngineEventId, 1);
+        var snapshot = await WaitForCondition(instance.GetPrimaryKey(), s => s.IsCompleted);
+        Assert.IsTrue(snapshot.CompletedActivities.Single(a => a.ActivityId == "ct1").IsCancelled);
+        await WaitForDispatcherFreed(taskId);
+        await Task.Delay(RedeliveryWindow);
+        Assert.AreEqual(1, TestHandlers.Executions.Count, "A cancelled task is not delivered again.");
+        Assert.AreEqual(0, CapturedLogEvents.Count<ExternalTaskDispatcherGrain>(SkippedInactiveActivityEventId),
+            "The cancelled delivery acked its event instead of leaving it to a redelivery.");
     }
 
     [TestMethod]
@@ -977,6 +1042,109 @@ public class GrpcExternalTaskWorkerTests : WorkflowTestBase
         Assert.IsNull(Variable(snapshot, "status"), "A failed task merges nothing.");
     }
 
+    // --- Claims: one delivery runs a task at a time (#818) ---
+
+    [TestMethod]
+    public async Task Running_task_stays_claimed_against_another_delivery_past_its_lease()
+    {
+        // Arrange — the gate holds the run.
+        await StartWorkerAsync("worker-a", s => s.AddExternalTaskHandler<GatedHandler>("grpc-claimed"));
+        await WaitForCatalogWorkers("grpc-claimed", "worker-a");
+        var instance = Cluster.GrainFactory.GetGrain<IWorkflowInstanceGrain>(Guid.NewGuid());
+        await instance.StartWorkflow(SingleCustomTaskWorkflow("grpc-claimed", "grpc-claimed"));
+        await TestHandlers.WaitForExecutions(1);
+        var ct1 = TestHandlers.Executions.Single().Context.ActivityInstanceId;
+
+        // Act — another dispatcher activation asks, once at once and once past the lease
+        // (WorkerTimeout, 3 s here), still within the 5 s execution timeout.
+        var atOnce = await instance.ClaimCustomTask(ct1, Guid.NewGuid(), TimeSpan.FromMinutes(1));
+        await Task.Delay(TestWorkerHeartbeatInterval * 3 + TimeSpan.FromMilliseconds(500));
+        var pastTheLease = await instance.ClaimCustomTask(ct1, Guid.NewGuid(), TimeSpan.FromMinutes(1));
+        TestHandlers.Gate.TrySetResult();
+
+        // Assert — the running delivery renewed its claim, and ran the task once.
+        Assert.AreEqual(CustomTaskClaimResult.Held, atOnce);
+        Assert.AreEqual(CustomTaskClaimResult.Held, pastTheLease);
+        var snapshot = await WaitForCondition(instance.GetPrimaryKey(), s => s.IsCompleted);
+        Assert.IsFalse(snapshot.IsFailed);
+        Assert.AreEqual(1, TestHandlers.Executions.Count);
+        Assert.AreEqual(CustomTaskClaimResult.Finished,
+            await instance.ClaimCustomTask(ct1, Guid.NewGuid(), TimeSpan.FromMinutes(1)));
+    }
+
+    [TestMethod]
+    public async Task First_delivery_takes_the_claim_journaled_with_the_publish()
+    {
+        // Arrange
+        await StartWorkerAsync("worker-a", s => s.AddExternalTaskHandler<EchoHandler>("grpc-reserved"));
+        await WaitForCatalogWorkers("grpc-reserved", "worker-a");
+        var instance = Cluster.GrainFactory.GetGrain<IWorkflowInstanceGrain>(Guid.NewGuid());
+
+        // Act
+        await instance.StartWorkflow(SingleCustomTaskWorkflow("grpc-reserved", "grpc-reserved"));
+
+        // Assert — one claim, written with the publish: the dispatcher's take journaled nothing.
+        var snapshot = await WaitForCondition(instance.GetPrimaryKey(), s => s.IsCompleted);
+        Assert.IsFalse(snapshot.IsFailed);
+        Assert.AreEqual(1, TestHandlers.Executions.Count);
+        Assert.HasCount(1, await ClaimEvents(instance.GetPrimaryKey()));
+    }
+
+    [TestMethod]
+    public async Task Redelivery_of_a_taken_reservation_is_held_while_the_task_runs()
+    {
+        // Arrange — the gate holds the run of the first delivery.
+        await StartWorkerAsync("worker-a", s => s.AddExternalTaskHandler<GatedHandler>("grpc-retaken"));
+        await WaitForCatalogWorkers("grpc-retaken", "worker-a");
+        var instance = Cluster.GrainFactory.GetGrain<IWorkflowInstanceGrain>(Guid.NewGuid());
+        await instance.StartWorkflow(SingleCustomTaskWorkflow("grpc-retaken", "grpc-retaken"));
+        await TestHandlers.WaitForExecutions(1);
+        var ct1 = TestHandlers.Executions.Single().Context.ActivityInstanceId;
+        var reservation = (await ClaimEvents(instance.GetPrimaryKey())).First().DispatchId;
+
+        // Act — the same event delivered again, and a delivery the instance did not publish.
+        var sameEvent = await instance.TakeCustomTask(ct1, reservation);
+        var unknown = await instance.TakeCustomTask(ct1, Guid.NewGuid());
+        TestHandlers.Gate.TrySetResult();
+
+        // Assert
+        Assert.AreEqual(CustomTaskClaimResult.Held, sameEvent.Result);
+        Assert.AreEqual(CustomTaskClaimResult.Held, unknown.Result);
+        var snapshot = await WaitForCondition(instance.GetPrimaryKey(), s => s.IsCompleted);
+        Assert.IsFalse(snapshot.IsFailed);
+        Assert.AreEqual(1, TestHandlers.Executions.Count);
+        Assert.AreEqual(CustomTaskClaimResult.Finished, (await instance.TakeCustomTask(ct1, reservation)).Result);
+    }
+
+    [TestMethod]
+    public async Task Task_claimed_by_a_delivery_that_died_runs_once_its_lease_runs_out()
+    {
+        // Arrange — no worker yet, so the task waits for one unclaimed; then a delivery claims it
+        // and dies (nothing renews or releases its claim).
+        var instance = Cluster.GrainFactory.GetGrain<IWorkflowInstanceGrain>(Guid.NewGuid());
+        await instance.StartWorkflow(SingleCustomTaskWorkflow("grpc-dead-claim", "grpc-dead-claim"));
+        var waiting = await WaitForCondition(instance.GetPrimaryKey(), s => s.ActiveActivities.Any(a => a.ActivityId == "ct1"));
+        var ct1 = waiting.ActiveActivities.Single(a => a.ActivityId == "ct1").ActivityInstanceId;
+        // The claim the task was published with runs out first (WorkerTimeout, 3 s here).
+        await Task.Delay(TestWorkerHeartbeatInterval * 3 + TimeSpan.FromMilliseconds(200));
+        var lease = TimeSpan.FromSeconds(4);
+        Assert.AreEqual(CustomTaskClaimResult.Granted, await instance.ClaimCustomTask(ct1, Guid.NewGuid(), lease));
+        var claimedAt = DateTime.UtcNow;
+
+        // Act
+        await StartWorkerAsync("worker-a", s => s.AddExternalTaskHandler<EchoHandler>("grpc-dead-claim"));
+        await WaitForCatalogWorkers("grpc-dead-claim", "worker-a");
+
+        // Assert — not run while the dead claim held, then run once by the redelivery.
+        var snapshot = await WaitForCondition(instance.GetPrimaryKey(), s => s.IsCompleted, timeoutMs: 30_000);
+        Assert.IsFalse(snapshot.IsFailed);
+        Assert.IsGreaterThanOrEqualTo(lease - TimeSpan.FromMilliseconds(500), DateTime.UtcNow - claimedAt);
+        Assert.AreEqual(1, TestHandlers.Executions.Count);
+    }
+
+    private async Task<List<CustomTaskClaimed>> ClaimEvents(Guid instanceId) =>
+        (await GetSiloService<IEventStore>().ReadEventsAsync(instanceId, 0)).OfType<CustomTaskClaimed>().ToList();
+
     // --- Deferred outcome and scheme wildcards (the Camunda bridge's shape, #1013) ---
 
     [TestMethod]
@@ -996,6 +1164,9 @@ public class GrpcExternalTaskWorkerTests : WorkflowTestBase
         var waiting = await QueryService.GetStateSnapshot(instance.GetPrimaryKey());
         var ct1 = waiting!.ActiveActivities.Single(a => a.ActivityId == "ct1");
         Assert.AreEqual(1, TestHandlers.Executions.Count, "A deferred task must not be delivered again.");
+        Assert.AreEqual(CustomTaskClaimResult.Deferred,
+            await instance.ClaimCustomTask(ct1.ActivityInstanceId, Guid.NewGuid(), TimeSpan.FromMinutes(1)),
+            "A deferred task stays claimed until it is reported (#818).");
         await WaitForDispatcherFreed(ct1.ActivityInstanceId);
         var commands = GetSiloService<IWorkflowCommandService>();
         Assert.IsNotNull(await commands.GetActiveActivityVariables(instance.GetPrimaryKey(), ct1.ActivityInstanceId));
@@ -1094,6 +1265,26 @@ public class GrpcExternalTaskWorkerTests : WorkflowTestBase
             WorkflowId = workflowId,
             Activities = [start, task, end],
             SequenceFlows = [new SequenceFlow("f1", start, task), new SequenceFlow("f2", task, end)]
+        };
+    }
+
+    private static WorkflowDefinition BoundaryTimerWorkflow(string workflowId, string taskType)
+    {
+        var start = new StartEvent("start");
+        var ct1 = new CustomTaskActivity("ct1", taskType);
+        var timeout = new BoundaryTimerEvent("timeout", "ct1", new TimerDefinition(TimerType.Duration, "PT30M"));
+        var end = new EndEvent("end");
+        var timeoutEnd = new EndEvent("timeoutEnd");
+        return new WorkflowDefinition
+        {
+            WorkflowId = workflowId,
+            Activities = [start, ct1, timeout, end, timeoutEnd],
+            SequenceFlows =
+            [
+                new SequenceFlow("f1", start, ct1),
+                new SequenceFlow("f2", ct1, end),
+                new SequenceFlow("f3", timeout, timeoutEnd)
+            ]
         };
     }
 

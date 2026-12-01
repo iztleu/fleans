@@ -25,7 +25,7 @@ Add the `Authentication` section to your `appsettings.json`:
 }
 ```
 
-Once `Authority` is set, all API endpoints (`/Definitions/*`, `/Execution/*`, `/Instances/*`, `/UserTasks/*`, `/custom-tasks`) require a valid `Authorization: Bearer <token>` header. Requests without a token receive `401 Unauthorized`.
+Once `Authority` is set, all API endpoints (`/Definitions/*`, `/Execution/*`, `/Instances/*`, `/UserTasks/*`, `/Deployments/*`, `/custom-tasks/*`) and the gRPC external-task service that [external workers](/fleans/guides/external-workers/) connect to require a valid `Authorization: Bearer <token>` header. Requests without a token receive `401 Unauthorized`. The token must also carry a Fleans role (`admin`, `operator`, `user`, `deployer` or `debugger`); without one every endpoint answers `403 Forbidden`. See [Authorization (roles)](/fleans/reference/authorization/).
 
 **Environment variable equivalent** (for Docker Compose or container deployments):
 
@@ -43,14 +43,16 @@ Authentication__RequireHttpsMetadata=false
 | `Audience` | No | `fleans-api` (MCP server: `fleans-mcp`) | Expected `aud` claim in the JWT. |
 | `RequireHttpsMetadata` | No | `true` | Set to `false` only for local dev with an HTTP-only IdP (e.g., Keycloak dev mode). |
 | `UserIdClaim` | No | `preferred_username` | JWT claim holding the acting user id for user-task claim/complete. Its values must match what your BPMN `camunda:assignee` / `camunda:candidateUsers` contain. `sub` is also accepted. |
+| `RoleClaim` | No | `roles` | JWT claim holding the caller's Fleans roles (`admin`, `operator`, `user`, `deployer`, `debugger`; one claim entry per role). Read by the API and the Admin UI. See [Authorization (roles)](/fleans/reference/authorization/). |
 | `GroupsClaim` | No | `groups` | JWT claim holding the caller's groups for `candidateGroups` checks and [deploy reviewer groups](/fleans/guides/deployments/#who-may-approve) (one claim entry per group). Also read by the Admin UI from the sign-in (ID token or UserInfo). Set it to `roles` to use roles instead. |
 
 ## Behavior when enabled
 
-- **All API endpoints** (`/Definitions/*`, `/Execution/*`, `/Instances/*`, `/UserTasks/*`, `/custom-tasks`) require a valid `Authorization: Bearer <token>` header. Unauthenticated requests receive `401 Unauthorized`.
+- **All API endpoints** (`/Definitions/*`, `/Execution/*`, `/Instances/*`, `/UserTasks/*`, `/Deployments/*`, `/custom-tasks/*`) and the **gRPC external-task service** require a valid `Authorization: Bearer <token>` header. Unauthenticated requests receive `401 Unauthorized`. A worker sends its token from `Fleans__ExternalTaskWorker__AccessToken` (or `AccessTokenProvider`); it needs the `operator` role.
+- **Each endpoint needs a role.** `user` reaches the tasklist, `operator` also runs and inspects instances, `deployer` deploys, `admin` does all of that and manages the cluster. A caller without the endpoint's role receives `403 Forbidden`. The full table is in [Authorization (roles)](/fleans/reference/authorization/).
 - **The MCP server** (`Fleans.Mcp`) reads the same `Authentication` keys and enforces bearer tokens on its MCP endpoint with audience `fleans-mcp`. The Aspire AppHost and the Helm chart pass one `Authority` to the API, the MCP server and the admin UI.
 - **Health endpoints** (`/health`, `/alive`) remain anonymous — they are exempt so that load balancers and orchestrators can probe without credentials. See [`Fleans.ServiceDefaults/Extensions.cs`](https://github.com/nightBaker/fleans/blob/main/src/Fleans/Fleans.ServiceDefaults/Extensions.cs) for the implementation.
-- **Swagger UI** remains accessible in development mode for testing.
+- **Swagger UI** (`/swagger`) is served only when `ASPNETCORE_ENVIRONMENT=Development`; the released images don't set it, so they have no Swagger UI.
 - **User-task identity comes from the token.** `POST /UserTasks/{id}/claim` and `/complete` act as the user in the `UserIdClaim` claim (default `preferred_username`). The body `UserId` field is optional. If you send it and it differs from the token, the request fails with `403 Forbidden`, so a caller can't act as another user. Body-supplied `UserGroups` are ignored; groups come from the `GroupsClaim` claim. A token without the user-id claim also gets `403`. This applies to releases after v0.5.0 ([#793](https://github.com/nightBaker/fleans/issues/793)). v0.5.0 and earlier trust the body `UserId` even under JWT.
 
 <figure class="arch-diagram" style="--arch-ratio: 480 / 738; max-width: 520px; margin-inline: auto">
@@ -63,29 +65,33 @@ Authentication__RequireHttpsMetadata=false
 ### Keycloak
 
 ```bash
-# 1. Start Keycloak dev instance
-docker run -p 8080:8080 \
+# 1. Start Keycloak dev instance on host port 8180
+#    (8080 and 8081 are taken by the Quick Start bundle's admin UI and API)
+docker run -p 8180:8080 \
   -e KC_BOOTSTRAP_ADMIN_USERNAME=admin \
   -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin \
   quay.io/keycloak/keycloak:latest start-dev
 
-# 2. Create realm "fleans", client "fleans-api" with client credentials grant
+# 2. Create realm "fleans", client "fleans-api" with client credentials grant.
+#    Create realm roles admin / operator / user, give the client's service account "admin",
+#    and add a "User Realm Role" mapper with token claim name "roles" (multivalued).
+#    See /fleans/reference/authorization/#identity-providers.
 
 # 3. Configure Fleans
 #    appsettings.json:
 #    "Authentication": {
-#      "Authority": "http://localhost:8080/realms/fleans",
+#      "Authority": "http://localhost:8180/realms/fleans",
 #      "Audience": "fleans-api",
 #      "RequireHttpsMetadata": false
 #    }
 
 # 4. Obtain a token and call the API
-TOKEN=$(curl -s -X POST http://localhost:8080/realms/fleans/protocol/openid-connect/token \
+TOKEN=$(curl -s -X POST http://localhost:8180/realms/fleans/protocol/openid-connect/token \
   -d "grant_type=client_credentials" \
   -d "client_id=fleans-api" \
   -d "client_secret=YOUR_SECRET" | jq -r '.access_token')
 
-curl -X POST https://localhost:7140/Definitions/deploy \
+curl -X POST http://localhost:8081/Definitions/deploy \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $TOKEN" \
   -d '{"BpmnXml":"..."}'
@@ -103,7 +109,7 @@ Configuration is identical — set `Authority` to your provider's OIDC discovery
 # Obtain a token from your identity provider, then:
 TOKEN="<your-jwt-token>"
 
-curl -X POST https://localhost:7140/Execution/start \
+curl -X POST http://localhost:8081/Execution/start \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $TOKEN" \
   -d '{"WorkflowId":"my-process"}'
@@ -134,7 +140,7 @@ public class BearerTokenHandler : DelegatingHandler
 builder.Services.AddTransient<BearerTokenHandler>();
 builder.Services.AddHttpClient<IFleansClient, FleansClient>(client =>
 {
-    client.BaseAddress = new Uri("https://localhost:7140");
+    client.BaseAddress = new Uri("http://localhost:8081");
 })
 .AddHttpMessageHandler<BearerTokenHandler>();
 ```
@@ -193,19 +199,34 @@ Authentication__ClientSecret=...  # source from a Secret/Key Vault binding in pr
 
 ### Multi-instance deployments
 
-When `Fleans.Web` runs as more than one replica, ASP.NET Data Protection keys are persisted to the existing `orleans-redis` Aspire resource so cookies issued by replica A decrypt on replica B. Single-replica deployments use the same path (it's a no-op on key cardinality, not behaviour).
+When `Fleans.Web` uses Redis for cluster membership (`Fleans__Clustering__Provider` unset or `Redis`, the default, as in the Compose bundle), it persists ASP.NET Data Protection keys to that `orleans-redis` connection, so cookies issued by replica A decrypt on replica B. With another clustering provider (for example `Postgres`), the Web host registers no Redis connection and keeps the keys in its own container: run a single `fleans-web` replica, and expect users to sign in again after it restarts.
 
 ### Reverse proxies
 
-If `Fleans.Web` sits behind a reverse proxy that terminates TLS, populate `KnownProxies` (or `KnownNetworks` for CIDR ranges) so `X-Forwarded-For` / `X-Forwarded-Proto` are honoured when constructing OIDC redirect URIs. Empty defaults are deliberately strict — without an explicit allowlist the framework discards the headers, preventing host-spoofing from untrusted networks.
+If `Fleans.Web` sits behind a reverse proxy or ingress that terminates TLS, populate `KnownProxies` (or `KnownNetworks` for CIDR ranges) so `X-Forwarded-For` / `X-Forwarded-Proto` are honoured when constructing OIDC redirect URIs. Empty defaults are deliberately strict — without an explicit allowlist the framework discards the headers, preventing host-spoofing from untrusted networks. Without it, the IdP sees an `http://` redirect URI behind an HTTPS ingress and rejects the sign-in (`redirect_uri_mismatch`).
+
+Both keys are lists. As environment variables, give each entry an index:
+
+```bash
+Authentication__KnownNetworks__0=10.0.0.0/8
+Authentication__KnownNetworks__1=172.16.0.0/12
+Authentication__KnownProxies__0=192.168.1.10
+```
+
+On the Helm chart, set them under `extraEnv` (see [Self-host with Helm](/fleans/guides/self-host-helm/)). Use the address range your ingress controller's pods run in. These keys are read only by `Fleans.Web`, and only when its authentication is on.
 
 ### Local dev
 
 A copy-paste Keycloak quickstart (Docker run, realm JSON, `dotnet user-secrets` commands, sample user) lives at [`tests/manual/30-web-auth/keycloak-dev.md`](https://github.com/nightBaker/fleans/blob/main/tests/manual/30-web-auth/keycloak-dev.md). The full manual test plan (login round-trip, dashboard guard, open-redirect attack table, antiforgery on logout) is at [`tests/manual/30-web-auth/test-plan.md`](https://github.com/nightBaker/fleans/blob/main/tests/manual/30-web-auth/test-plan.md).
 
-### Roles (deferred)
+### Roles
 
-This slice authenticates only — every signed-in user has the same access. Role-based policies (`Admin`, `Operator`, `Viewer`) and per-page `[Authorize(Roles=…)]` are deliberately a separate slice, mirroring the same staging used for the API in [#341](https://github.com/nightBaker/fleans/issues/341). The OIDC handler already maps the `roles` claim from the token; the follow-up slice adds policy registration and component-level enforcement.
+Pages need a role too: Settings needs only a sign-in, the operations pages need `operator`, the editor
+needs `deployer` or `admin`, Custom Tasks and the environments board need `admin`, and the instance
+page's Debug mode needs `debugger` or `admin`. The side rail shows only the sections
+the user may open, and a signed-in user without the page's role sees *Access denied* rather than
+another sign-in. The roles are read from the ID token or UserInfo through `Authentication:RoleClaim`.
+See [Authorization (roles)](/fleans/reference/authorization/#admin-ui-pages).
 
 ## Testing & troubleshooting
 
@@ -221,14 +242,15 @@ The manual regression test plans for authentication live at:
 | `401` with `invalid_token` in `WWW-Authenticate` | `Audience` mismatch — the token's `aud` claim doesn't match the configured value |
 | `401` on `/health` or `/alive` | Not expected — these endpoints are always anonymous; check for a reverse proxy stripping the path |
 | `403` `UserId does not match the authenticated user` on claim/complete | The body `UserId` differs from the token's `UserIdClaim` value. Omit `UserId` or send the token's value |
+| `403` on every endpoint with a valid token | The token has no Fleans role in `Authentication:RoleClaim`. See [Authorization (roles)](/fleans/reference/authorization/#troubleshooting) |
 | `403` `Authenticated user has no user id claim` on claim/complete | The token lacks the `UserIdClaim` claim. Add a mapper in your IdP or point `Authentication:UserIdClaim` at a claim the token carries |
 
 ## Related
 
-- Role-based authorization for both API and Management UI — tracked in [#341](https://github.com/nightBaker/fleans/issues/341).
+- [Authorization (roles)](/fleans/reference/authorization/) — the `admin` / `operator` / `user` / `deployer` / `debugger` roles and the role-to-endpoint and role-to-page tables.
 
 ## See also
 
 - [Observability](/fleans/reference/observability/) — health checks, metrics, logging, tracing, dashboards, alerting
 - [Deployment](/fleans/reference/deployment/) — how to wire `Authentication:Authority` / `Authentication:Audience` (and the OIDC client id/secret for the admin UI) into Docker Compose, Kubernetes, and bare-VM deployments, including reverse-proxy + `KnownProxies` notes.
-- [Self-Hosting on Kubernetes](/fleans/reference/self-hosting/) — OIDC opt-in on the Helm chart.
+- [Helm Chart — Authentication](/fleans/guides/self-host-helm/#authentication-oidc-for-the-admin-ui-jwt-for-rest--mcp) — OIDC opt-in on the Helm chart.

@@ -39,8 +39,10 @@ public record WorkflowCompleted : WorkflowEvent;
 public record WorkflowCancelled([property: Id(0)] string Reason) : WorkflowEvent;
 /// <summary>
 /// The instance terminated because an unhandled activity failure left it with no live
-/// tokens (no active activities, no completed root end event). Carries the failure that
-/// ended it so the terminal state is self-describing (#762).
+/// tokens (no active activities, no completed root end event), or because a root-scope event
+/// sub-process listener could not be registered — then <c>FailedActivityId</c> is that
+/// start event and <c>FailedActivityInstanceId</c> is the instance id, its listener host.
+/// Carries the failure that ended it so the terminal state is self-describing (#762).
 /// </summary>
 [GenerateSerializer, Alias("ev.WorkflowFailed")]
 public record WorkflowFailed(
@@ -113,13 +115,13 @@ public record GatewayForkTokenAdded([property: Id(0)] Guid ForkInstanceId, [prop
 [GenerateSerializer, Alias("ev.GatewayForkRemoved")]
 public record GatewayForkRemoved([property: Id(0)] Guid ForkInstanceId) : WorkflowEvent;
 [GenerateSerializer, Alias("ev.ComplexGatewayJoinStateCreated")]
-public record ComplexGatewayJoinStateCreated([property: Id(0)] string GatewayActivityId, [property: Id(1)] Guid FirstActivityInstanceId, [property: Id(2)] string ActivationCondition, [property: Id(3)] Guid WorkflowInstanceId) : WorkflowEvent;
+public record ComplexGatewayJoinStateCreated([property: Id(0)] string GatewayActivityId, [property: Id(1)] Guid FirstActivityInstanceId, [property: Id(2)] string ActivationCondition, [property: Id(3)] Guid WorkflowInstanceId, [property: Id(4)] Guid? ScopeId = null) : WorkflowEvent;
 [GenerateSerializer, Alias("ev.ComplexGatewayJoinStateTokenIncremented")]
-public record ComplexGatewayJoinStateTokenIncremented([property: Id(0)] string GatewayActivityId) : WorkflowEvent;
+public record ComplexGatewayJoinStateTokenIncremented([property: Id(0)] string GatewayActivityId, [property: Id(1)] Guid? ScopeId = null) : WorkflowEvent;
 [GenerateSerializer, Alias("ev.ComplexGatewayJoinStateFired")]
-public record ComplexGatewayJoinStateFired([property: Id(0)] string GatewayActivityId) : WorkflowEvent;
+public record ComplexGatewayJoinStateFired([property: Id(0)] string GatewayActivityId, [property: Id(1)] Guid? ScopeId = null, [property: Id(2)] int? ExpectedTokenCount = null) : WorkflowEvent;
 [GenerateSerializer, Alias("ev.ComplexGatewayJoinStateRemoved")]
-public record ComplexGatewayJoinStateRemoved([property: Id(0)] string GatewayActivityId) : WorkflowEvent;
+public record ComplexGatewayJoinStateRemoved([property: Id(0)] string GatewayActivityId, [property: Id(1)] Guid? ScopeId = null) : WorkflowEvent;
 
 // Parent/child
 [GenerateSerializer, Alias("ev.ParentInfoSet")]
@@ -149,11 +151,24 @@ public record UserTaskCancelled([property: Id(0)] Guid ActivityInstanceId, [prop
 public record EscalationUncaughtRaised(
     [property: Id(0)] string EscalationCode, [property: Id(1)] string SourceActivityId) : WorkflowEvent;
 
-// Timer cycle tracking
+// Custom-task claims (#818): the dispatch that may run a custom task. A claim held by another
+// dispatch and not yet expired at OccurredAt wins on Apply, so the first of two concurrent claims
+// keeps the task even when both are journaled.
+[GenerateSerializer, Alias("ev.CustomTaskClaimed")]
+public record CustomTaskClaimed(
+    [property: Id(0)] Guid ActivityInstanceId, [property: Id(1)] Guid DispatchId,
+    [property: Id(2)] DateTimeOffset? LeaseUntil) : WorkflowEvent;
+[GenerateSerializer, Alias("ev.CustomTaskClaimReleased")]
+public record CustomTaskClaimReleased([property: Id(0)] Guid ActivityInstanceId, [property: Id(1)] Guid DispatchId) : WorkflowEvent;
+
+// Timer fire tracking: a non-interrupting timer's remaining cycle (or, for a one-shot timer, its
+// own definition: it fired and is spent), and the due time of the tick that fired it, so a
+// redelivered tick of the same repetition is recognised (#1137). Null RemainingCycle drops the row.
 [GenerateSerializer, Alias("ev.TimerCycleUpdated")]
 public record TimerCycleUpdated(
     [property: Id(0)] Guid HostActivityInstanceId, [property: Id(1)] string TimerActivityId,
-    [property: Id(2)] Activities.TimerDefinition? RemainingCycle) : WorkflowEvent;
+    [property: Id(2)] Activities.TimerDefinition? RemainingCycle,
+    [property: Id(3)] DateTimeOffset? FiredDueAt = null) : WorkflowEvent;
 
 // Conditional event watchers
 [GenerateSerializer, Alias("ev.ConditionalWatcherRegistered")]
@@ -187,12 +202,15 @@ public record CompensationHandlerSpawned(
     [property: Id(0)] Guid HandlerInstanceId,
     [property: Id(1)] string CompensableActivityDefinitionId,
     [property: Id(2)] string HandlerActivityId,
-    [property: Id(3)] Guid? ScopeId) : WorkflowEvent;
+    [property: Id(3)] Guid? ScopeId,
+    // The compensated activity instance: the snapshot this handler runs for (#841).
+    [property: Id(4)] Guid CompensatedActivityInstanceId) : WorkflowEvent;
 
 [GenerateSerializer, Alias("ev.CompensationEntryMarkedCompensated")]
 public record CompensationEntryMarkedCompensated(
     [property: Id(0)] string ActivityDefinitionId,
-    [property: Id(1)] Guid? ScopeId) : WorkflowEvent;
+    [property: Id(1)] Guid? ScopeId,
+    [property: Id(2)] Guid CompensatedActivityInstanceId) : WorkflowEvent;
 
 [GenerateSerializer, Alias("ev.CompensationWalkCompleted")]
 public record CompensationWalkCompleted([property: Id(0)] Guid? ScopeId) : WorkflowEvent;
@@ -216,3 +234,28 @@ public record TransactionOutcomeSet(
     [property: Id(1)] States.TransactionOutcome Outcome,
     [property: Id(2)] string? ErrorCode,
     [property: Id(3)] string? ErrorMessage) : WorkflowEvent;
+
+// Instance migration (#1069)
+/// <summary>
+/// The instance moved from one version of its process to another. <see cref="Mappings"/> holds
+/// only the pairs that change an element id; every other element keeps its id. Apply renames the
+/// running state (active entries, timer cycles, conditional watchers, join states, uncompensated
+/// compensation log entries) and leaves finished entries alone — history describes what really ran.
+/// </summary>
+[GenerateSerializer, Alias("ev.InstanceMigrated")]
+public record InstanceMigrated(
+    [property: Id(0)] string SourceProcessDefinitionId,
+    [property: Id(1)] string TargetProcessDefinitionId,
+    [property: Id(2)] List<InstanceMigration.ActivityMapping> Mappings,
+    [property: Id(3)] string MigrationId) : WorkflowEvent;
+
+/// <summary>
+/// A migration replaced a waiting user task's assignment (assignee, candidates, expected outputs)
+/// with the target version's. A claim is kept; when the claimant no longer qualifies, a
+/// <see cref="UserTaskUnclaimed"/> follows.
+/// </summary>
+[GenerateSerializer, Alias("ev.UserTaskRedefined")]
+public record UserTaskRedefined(
+    [property: Id(0)] Guid ActivityInstanceId, [property: Id(1)] string? Assignee,
+    [property: Id(2)] List<string> CandidateGroups, [property: Id(3)] List<string> CandidateUsers,
+    [property: Id(4)] List<string>? ExpectedOutputVariables) : WorkflowEvent;

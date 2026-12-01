@@ -40,7 +40,7 @@ These are the keys every production silo reads at startup.
 | --- | --- | --- | --- |
 | `Fleans__Role` | `Fleans:Role` | `Fleans.Api`, `Fleans.WorkerHost` | `"Combined"` (Api), `"Worker"` (WorkerHost — defaulted at startup if absent) |
 
-Allowed values: `Core`, `Worker`, `Combined` (case-insensitive), plus `Api` on `Fleans.Api`. Invalid values throw at startup. The role is stamped into the Orleans `SiloName` as `{role}-{machine}-{guid}`, visible in the Orleans Dashboard's silo membership page.
+Allowed values: `Core`, `Worker`, `Combined` (case-insensitive), plus `Api` on `Fleans.Api`. Invalid values throw at startup. The role is stamped into the Orleans `SiloName` as `{role}-{machine}-{guid}`, visible in the Orleans Dashboard's silo membership page. With [`Fleans:Kubernetes:Enabled`](#clustering-orleans-membership) the silo name is the pod name instead, which must start with `{role}-`.
 
 `Api` makes `Fleans.Api` an Orleans client with no grains instead of a silo: it serves only the REST API, so REST capacity scales without adding silos. It joins the cluster through the membership table like the Web and MCP hosts, so it needs the silos' `Fleans:Clustering:Provider` and connection, `Orleans:ServiceId` / `Orleans:ClusterId`, and the persistence keys (REST reads the query database). Silo-only keys (`Fleans:Reminders:*`, `Fleans:Streaming:*`, `Fleans:Kubernetes:Enabled`, `Fleans:LoadShedding:*`) are ignored. Run at least one `Core` or `Combined` silo next to it.
 
@@ -54,7 +54,7 @@ Allowed values: `Core`, `Worker`, `Combined` (case-insensitive), plus `Api` on `
 | `Persistence__Journal__Provider` | `Persistence:Journal:Provider` | `Fleans.ServiceDefaults` | Empty = `Postgres` (case-insensitive; accepts `Postgres`, `Citus` or `Sqlite`). On a SQLite main database without `fleans-journal` the journal stays in the SQLite file. |
 | `Persistence__Journal__Citus__ShardCount` | `Persistence:Journal:Citus:ShardCount` | `Fleans.Persistence` | `128` (1–64000; validated at startup; applied when the journal tables are first distributed) |
 
-The provider toggle. `Postgres` runs `MigrateAsync()` at startup; `Sqlite` runs `EnsureCreated()`. SQLite is dev-only and ignored in container/k8s deployments. Any other value (typo like `PostgreSQL`, empty string, whitespace) throws `ArgumentException` at silo startup so misconfigured deployments fail fast instead of silently falling back to an in-pod SQLite file.
+The provider toggle. `Postgres` runs `MigrateAsync()` at startup; `Sqlite` runs `EnsureCreated()`. SQLite is for local development only, but it is not ignored in containers: an unset provider selects SQLite (a `fleans-dev.db` file inside the container, lost with it), so always set `Persistence__Provider=Postgres` on every process. Any other value (typo like `PostgreSQL`, empty string, whitespace) throws `ArgumentException` at silo startup so misconfigured deployments fail fast instead of silently falling back to an in-pod SQLite file.
 
 `Persistence:Journal:Provider` picks the store for the workflow journal (event batches + snapshots), which can live in a different database from everything else — see [Separate journal database](/fleans/reference/persistence/#separate-journal-database). `Citus` is PostgreSQL with the journal tables distributed by instance id at startup. Unknown values throw `ArgumentException` at startup.
 
@@ -93,7 +93,7 @@ The projector writes the read model in batches: each silo that runs it groups th
 | `Fleans__Worker__EvaluatorKeyCount` | `Fleans:Worker:EvaluatorKeyCount` | `Fleans.Application` | `16` |
 | `Fleans__Worker__ScriptResultTimeout` | `Fleans:Worker:ScriptResultTimeout` | `Fleans.Application` | `00:00:30` |
 
-Conditions — gateway flows, complex-gateway activation, multi-instance completion and conditional events — are evaluated inside the workflow instance, with no network hop. Script tasks run on the script executor, a stateless worker that runs only on `Worker` / `Combined` silos: the instance dispatches the script to it and the executor reports the result back.
+Conditions — gateway flows, complex-gateway activation, multi-instance completion and conditional events — are evaluated inside the workflow instance, with no network hop. Script tasks run on the script executor, a stateless worker placed on `Worker` / `Combined` silos — or, when the cluster has neither, on any silo (logged as Warning, EventId 11301): the instance dispatches the script to it and the executor reports the result back.
 
 `EvaluatorKeyCount` is how many grain keys the engine spreads script dispatches (and conditional start events' evaluations) over. A `Core` silo sends each key to one worker silo and keeps that choice, so the key count caps how many worker silos one core silo can use. Keep it well above the number of worker silos; a larger value only adds idle activations. On `Worker` / `Combined` silos every key runs locally. Set the same value on every silo. Must be greater than `0`; the silo fails at startup otherwise.
 
@@ -142,7 +142,7 @@ Set on the engine silos, the same value on each. Every custom task goes to a wor
 | `Fleans__ExternalTasks__WorkerTimeout` | `Fleans:ExternalTasks:WorkerTimeout` | `Fleans.Application` | `00:00:45` |
 | `Fleans__ExternalTasks__ExecutionTimeout` | `Fleans:ExternalTasks:ExecutionTimeout` | `Fleans.Application` | `00:05:00` |
 
-`HeartbeatInterval` is how often a connected worker is renewed (and sent a heartbeat); a worker not renewed for `WorkerTimeout` (must be longer) is no longer picked and leaves the catalog. `ExecutionTimeout` is how long the engine waits for one delivery's outcome before it cancels the task on the worker and delivers it again; keep it below `MaxEventDeliveryTime` above. Invalid values fail at startup.
+`HeartbeatInterval` is how often a connected worker is renewed (and sent a heartbeat); a worker not renewed for `WorkerTimeout` (must be longer) is no longer picked and leaves the catalog. `WorkerTimeout` is also how long a delivery holds a task without renewing it, so the longest wait before a task held by a silo that died is offered again. `ExecutionTimeout` is how long the engine waits for one delivery's outcome before it cancels the task on the worker and delivers it again; keep it below `MaxEventDeliveryTime` above. Invalid values fail at startup.
 
 Workers built on `Fleans.ExternalTasks.Sdk` read `Fleans:ExternalTaskWorker` (`EngineUrl`, `WorkerName`, `UseGrpcWeb`, `AccessToken`, `MaxConcurrentTasks`, `ReconnectDelay`) — see the [guide](/fleans/guides/external-workers/#3-write-a-net-worker).
 
@@ -160,6 +160,12 @@ Every pending BPMN timer is one Orleans reminder. Every silo — engine and cust
 
 `ReminderLoadingWindow` keeps only reminders due within the window in memory (it must be at least `RefreshReminderListPeriod`). A longer window rides out a longer reminder-store outage without late timers, at the cost of silo memory.
 
+| Env var | Config key | Read at | Default |
+| --- | --- | --- | --- |
+| `Fleans__Timers__DeliveryConcurrency` | `Fleans:Timers:DeliveryConcurrency` | `Fleans.Application` (Core silos) | `64`. Since v0.15.0. |
+
+`DeliveryConcurrency` is how many due timers one Core silo delivers to their workflow instances at a time; the instances themselves can live on any Core silo, so the cluster as a whole delivers about `silos × DeliveryConcurrency` at once. Orleans fires every due reminder at once; each delivery reactivates its instance, so a burst of timers above what the cluster can process would otherwise run all at once and exhaust the silos' memory. A timer that falls due while every slot is busy is not delivered on that tick: its reminder stays and ticks again a minute later, and `fleans.timer.deferred` counts the skipped tick. A saturated silo logs one Warning (EventId 10007) at most once a minute. A burst above capacity therefore shows up as timer lag (`fleans.timer.lag`) in steps of a minute instead of failing silos. Below capacity no tick is deferred. Deferred timers have no priority over newly due ones, so under a sustained overload (not a one-off burst) a single timer can be deferred many minutes in a row. On a 4-vCPU test stack with three 1 GB Core silos, 64 drained 60 000 timers due within one minute in about 6.5 minutes with no silo lost; 128 was barely faster and used more memory, 32 took 10.5 minutes ([load testing](/fleans/reference/load-testing/)). Raise it on Core silos with more CPU and memory, lower it if silos run short of memory when many timers fall due together. Values below 1 fail at startup.
+
 ### Clustering (Orleans membership)
 
 The membership table decides which silo is alive. Every silo **and** every Orleans client (Web, MCP, custom worker hosts) of one cluster must use the same provider — the table is also the clients' gateway list.
@@ -170,8 +176,15 @@ The membership table decides which silo is alive. Every silo **and** every Orlea
 | `Fleans__Kubernetes__Enabled` | `Fleans:Kubernetes:Enabled` | `Fleans.ServiceDefaults` (silos) | `false` (the Helm chart sets `true`) |
 | `POD_NAME`, `POD_NAMESPACE`, `POD_IP` | — | Orleans Kubernetes hosting | From the Kubernetes downward API. |
 | `shutdownTimeoutSeconds` | `shutdownTimeoutSeconds` | .NET host (`HostOptions.ShutdownTimeout`) | `30`; the Helm chart sets `terminationGracePeriodSeconds − 10`. |
+| `Fleans__Clustering__Membership__<Option>` | `Fleans:Clustering:Membership:<Option>` | `Fleans.ServiceDefaults` (silos) | Orleans' `ClusterMembershipOptions` defaults, e.g. `IAmAliveTablePublishTimeout` `00:00:30`, `NumMissedTableIAmAliveLimit` `3`, `ProbeTimeout` `00:00:05`, `MaxJoinAttemptTime` `00:05:00`, `DefunctSiloExpiration` `7.00:00:00`. Since v0.15.0. |
 
 `Redis` keeps membership on the `orleans-redis` connection. Redis replication is asynchronous, so a Redis failover can drop an acknowledged membership write. **`Postgres` is the recommended production provider**: it requires `Persistence:Provider=Postgres` (the silo refuses to start otherwise), uses `ConnectionStrings:fleans-cluster`, falling back to `ConnectionStrings:fleans`, and creates its tables at startup (the database must exist). Run that Postgres highly available (e.g. Patroni) — while the table is unreachable no silo can join or be declared dead. Unknown provider values fail startup.
+
+**Restarting after a crash.** A silo that crashed, or whose stop ran out of time, stays *Active* in a persistent membership table, and Orleans won't let a new silo join while it can't reach an Active one. A starting silo therefore declares dead any other Active silo whose heartbeat it has watched stay unchanged for longer than `IAmAliveTablePublishTimeout × NumMissedTableIAmAliveLimit` (90 s by default) and logs EventId 11410 for each; live silos rewrite their heartbeat every 30 s. So a single silo restarted right after a crash turns healthy within about 100 s instead of failing to start. To shorten that on a single-silo install, set `Fleans__Clustering__Membership__IAmAliveTablePublishTimeout=00:00:10` (30 s window).
+
+This sweep is new in **v0.15.0**. On v0.14.0 and earlier a restarted silo never declares the stale silo dead and exits after 5 minutes, so waiting ends in a restart loop. Recover by hand instead: stop every silo, mark the stale entries dead, then start the silos. On Postgres run `UPDATE orleansmembershiptable SET status = 6 WHERE status = 3;`. On Redis delete the membership key `<Orleans:ServiceId>/members/<Orleans:ClusterId>` (`DEL fleans/members/fleans` with the default ids).
+
+To keep the stale entry from appearing at all, give every silo container 60 s to stop and set `shutdownTimeoutSeconds=50`, the same 10 s margin the Helm chart uses: `docker run --stop-timeout 60` or Compose `stop_grace_period: 60s`. Docker's default of 10 s can kill a silo before it leaves the table. The [topology](/fleans/guides/topology-single-postgres/) Compose files and the release Compose bundle set both.
 
 `Fleans:Kubernetes:Enabled=true` turns on Orleans Kubernetes hosting: a silo whose pod is gone is declared dead immediately instead of after the probe window. The pod name becomes the silo name and **must start with the silo's role** (`core-…`, `worker-…`, `combined-…`), because Fleans placement reads the role from that prefix; the silo refuses to start otherwise. The pod's service account needs `get`, `list`, `watch` and `patch` on `pods`, and the pods need the labels `orleans/serviceId` / `orleans/clusterId` matching `Orleans__ServiceId` / `Orleans__ClusterId`. The [Helm chart](/fleans/guides/self-host-helm/#clustering-and-kubernetes-hosting) sets all of this up.
 
@@ -216,14 +229,23 @@ It is on by default because it only moves when the target is missed — a health
 
 ### Authentication
 
-Auth keys are **per-host** — the API and the Web admin UI use different OIDC flows (JWT-bearer vs OIDC code-flow), so the keys split cleanly between hosts. Setting an API-only key on the Web silo (or vice-versa) has no effect.
+Auth keys are **per-host** — the API and the Web admin UI use different OIDC flows (JWT-bearer vs OIDC code-flow), so the keys split cleanly between hosts. Setting an API-only key on the Web host (or vice-versa) has no effect.
 
 | Env var | Config key | Read at | Applies to |
 | --- | --- | --- | --- |
 | `Authentication__Authority` | `Authentication:Authority` | `Fleans.Api`, `Fleans.Web`, `Fleans.Mcp` | **All HTTP hosts.** OIDC issuer URL. Setting this enables JWT enforcement on every API and MCP endpoint and OIDC sign-in on the admin UI. Auth disabled when missing. |
-| `Authentication__Audience` | `Authentication:Audience` | `Fleans.Api`, `Fleans.Mcp` | JWT `aud` claim the host requires. Default: `"fleans-api"` (API), `"fleans-mcp"` (MCP). Setting on the Web silo has no effect. |
+| `Authentication__Audience` | `Authentication:Audience` | `Fleans.Api`, `Fleans.Mcp` | JWT `aud` claim the host requires. Default: `"fleans-api"` (API), `"fleans-mcp"` (MCP). Setting it on the Web host has no effect. |
+| `Authentication__RequireHttpsMetadata` | `Authentication:RequireHttpsMetadata` | `Fleans.Api`, `Fleans.Web`, `Fleans.Mcp` | Default `true`: the IdP's metadata must be served over HTTPS. Set `false` only for a local IdP on plain HTTP. |
+| `Authentication__RoleClaim` | `Authentication:RoleClaim` | `Fleans.Api`, `Fleans.Web` | Claim holding the caller's Fleans roles (`admin`, `operator`, `user`, `deployer`, `debugger`). Default: `"roles"`. Set the same value on both hosts. See [Authorization (roles)](/fleans/reference/authorization/). |
 | `Authentication__ClientId` | `Authentication:ClientId` | `Fleans.Web` | **Web only.** OIDC client identifier for the Blazor Server admin UI. Setting on the API has no effect. |
 | `Authentication__ClientSecret` | `Authentication:ClientSecret` | `Fleans.Web` | **Web only.** OIDC client secret. Source from a Secret/Key Vault, not appsettings, in production. |
+| `Authentication__CookieExpireMinutes` | `Authentication:CookieExpireMinutes` | `Fleans.Web` | **Web only.** Lifetime of the sign-in cookie, sliding. Default `60`. |
+| `Authentication__UserIdClaim` | `Authentication:UserIdClaim` | `Fleans.Api` | Claim that identifies the caller for user-task claims and assignments. Default `"preferred_username"`. |
+| `Authentication__GroupsClaim` | `Authentication:GroupsClaim` | `Fleans.Api`, `Fleans.Web` | Claim holding the caller's groups, for user-task candidate groups and deploy reviewer groups. Default `"groups"`. Set the same value on both hosts. |
+| `Authentication__KnownProxies__N` | `Authentication:KnownProxies:N` | `Fleans.Web` | **Web only.** IP addresses of reverse proxies whose `X-Forwarded-For` / `X-Forwarded-Proto` are honoured, e.g. `Authentication__KnownProxies__0=10.0.0.5`. Default: none, so the headers are ignored. |
+| `Authentication__KnownNetworks__N` | `Authentication:KnownNetworks:N` | `Fleans.Web` | **Web only.** The same as CIDR ranges, e.g. `Authentication__KnownNetworks__0=10.0.0.0/8`. Behind a TLS-terminating proxy or Kubernetes Ingress set one of the two, or the admin UI builds an `http://` OIDC redirect URI. |
+
+With `Authentication:Authority` unset, the REST API, the gRPC external-task endpoint, the MCP server and the admin UI accept anonymous requests, and every role check allows everyone. The admin UI turns sign-in on only when `ClientId` is set as well.
 
 See [Authentication](/fleans/reference/authentication/) for the full role-claim plan and reverse-proxy guidance.
 
@@ -238,6 +260,15 @@ See the [Deploy approvals and environments guide](/fleans/guides/deployments/).
 | `Fleans__Environment__Name` | `Fleans:Environment:Name` | `Fleans.Web` | *(empty: "this Fleans cluster")* | This cluster's name in the Admin UI. |
 | `Fleans__Environment__PromotionTargets__N__Name`, `…__ApiUrl` | `Fleans:Environment:PromotionTargets:N:Name`, `…:ApiUrl` | `Fleans.Web` | *(none)* | Clusters this Admin UI can promote a version to. Names must be unique, URLs absolute — checked at startup. |
 | `Fleans__Environment__PromotionTargets__N__TokenUrl`, `…__ClientId`, `…__ClientSecret`, `…__Scope` | `…:TokenUrl`, `…:ClientId`, `…:ClientSecret`, `…:Scope` | `Fleans.Web` | *(none)* | OAuth2 client credentials for a target with authentication on. |
+
+### Instance migration
+
+See the [Instance migration guide](/fleans/guides/instance-migration/).
+
+| Env var | Config key | Read at | Default | Purpose |
+| --- | --- | --- | --- | --- |
+| `Fleans__Migration__MaxBatchSize` | `Fleans:Migration:MaxBatchSize` | `Fleans.Api`, `Fleans.Web` | `100` | Most instances one migrate request handles; a version with more migrates a batch at a time (continuation token). |
+| `Fleans__Migration__MaxParallelism` | `Fleans:Migration:MaxParallelism` | `Fleans.Api`, `Fleans.Web` | `16` | Instances migrated at once within a request. |
 
 ### Editor AI assistant
 
@@ -258,7 +289,7 @@ The same endpoint serves the optional [Knowledge tab](/fleans/guides/knowledge/)
 | `ConnectionStrings__fleans-journal` | `ConnectionStrings:fleans-journal` | `Fleans.ServiceDefaults` | Optional database for the workflow journal (event batches + snapshots). Falls back to the `fleans` database when unset; required when `Persistence:Journal:Provider` is not of the main provider's family (e.g. a PostgreSQL journal next to SQLite). |
 | `ConnectionStrings__fleans-reminders` | `ConnectionStrings:fleans-reminders` | `Fleans.ServiceDefaults` | Optional dedicated database for the Orleans reminders when `Fleans:Reminders:Provider=Postgres` (recommended in production). Falls back to `fleans` when unset. See [Reminders](#reminders-timers). |
 | `ConnectionStrings__fleans-cluster` | `ConnectionStrings:fleans-cluster` | `Fleans.ServiceDefaults` | Optional dedicated database for the Orleans membership table when `Fleans:Clustering:Provider=Postgres`. Falls back to `fleans` when unset. See [Clustering](#clustering-orleans-membership). |
-| `ConnectionStrings__orleans-redis` | `ConnectionStrings:orleans-redis` | `Fleans.Api`, `Fleans.WorkerHost`, `Fleans.Web`, `Fleans.Mcp` | **Required** — Redis membership (the default `Fleans:Clustering:Provider`), Redis streams and Redis reminders. Note the name — it's `orleans-redis`, not bare `redis`. |
+| `ConnectionStrings__orleans-redis` | `ConnectionStrings:orleans-redis` | `Fleans.Api`, `Fleans.WorkerHost`, `Fleans.Web`, `Fleans.Mcp` | **Required while clustering, reminders or streams use Redis** (all three default to Redis; on Orleans clients only clustering counts) — see [Redis](#redis). The process fails at startup when it needs the connection and it is missing. Note the name — it's `orleans-redis`, not bare `redis`. |
 
 ### .NET runtime
 
@@ -269,12 +300,16 @@ These are standard ASP.NET Core / .NET runtime keys, not Fleans-specific — lis
 | `ASPNETCORE_URLS` | Kestrel binding URL(s). Overrides `launchSettings.json` and `applicationUrl`. |
 | `ASPNETCORE_HTTP_PORTS` | Newer alternative to `ASPNETCORE_URLS` for plain-port binding (e.g. `8080`). |
 | `DOTNET_PRINT_TELEMETRY_MESSAGE` | Set `false` to suppress the .NET CLI telemetry banner at process startup. |
-| `Orleans__ClusterId` | Orleans cluster identifier. Default `dev`; set explicitly per environment (e.g. `fleans-production`). See [Deployment / Update strategy](/fleans/reference/deployment/#update-strategy) for rolling-restart constraints. |
-| `Orleans__ServiceId` | Orleans service identifier. Stable per logical service. |
+| `Orleans__ClusterId` | Orleans cluster identifier. Set it explicitly per environment (e.g. `fleans-production`), the same on every process of the cluster. See [Deployment / Update strategy](/fleans/reference/deployment/#update-strategy) for rolling-restart constraints. |
+| `Orleans__ServiceId` | Orleans service identifier. Stable per logical service, the same on every process. |
+| `Orleans__Endpoints__SiloPort` | Port silos use to talk to each other. Default `11111`. Silos only. |
+| `Orleans__Endpoints__GatewayPort` | Port Orleans clients (Web, MCP, `Fleans:Role=Api`) connect to on every silo. Default `30000`. Silos only. |
+| `Orleans__Endpoints__AdvertisedIPAddress` | Address a silo writes into the membership table for the others to dial. Default: detected from the host's network interfaces. See [Running the containers yourself](/fleans/reference/deployment/#running-the-containers-yourself). |
+| `HTTP_PORTS` | Plain-port Kestrel binding, the same as `ASPNETCORE_HTTP_PORTS`; the images listen on `8080` by default. |
 
 ## Deployment-specific cross-references
 
-- [Deployment](/fleans/reference/deployment/) — full docker-compose / k8s / systemd examples that consume these keys end-to-end.
+- [Deployment](/fleans/reference/deployment/) — the Compose bundle, Kubernetes manifests, and [running the containers yourself](/fleans/reference/deployment/#running-the-containers-yourself) with the minimum keys per process.
 - [Persistence](/fleans/reference/persistence/) — provider-specific connection-string semantics and migration behavior.
 - [Streaming](/fleans/reference/streaming/) — Kafka topic naming, at-least-once semantics, and the `memory`-vs-`kafka` decision.
-- [Authentication](/fleans/reference/authentication/) — full IdP setup walkthrough that consumes the four `Authentication:*` keys.
+- [Authentication](/fleans/reference/authentication/) — full IdP setup walkthrough that consumes the `Authentication:*` keys above.
