@@ -153,6 +153,10 @@ public partial class WorkflowInstance
         Message = "Message delivery not consumed for activityId='{ActivityId}', hostActivityInstanceId={HostActivityInstanceId}: the catch is no longer waiting (completed, cancelled, or its interrupting event sub-process is already running)")]
     private partial void LogStaleMessageDeliveryIgnored(string activityId, Guid hostActivityInstanceId);
 
+    [LoggerMessage(EventId = 1053, Level = LogLevel.Information,
+        Message = "Message delivery {OperationId} for activityId='{ActivityId}', hostActivityInstanceId={HostActivityInstanceId} was already applied by an earlier attempt; acknowledged without applying it again")]
+    private partial void LogMessageDeliveryDeduplicated(string operationId, string activityId, Guid hostActivityInstanceId);
+
     [LoggerMessage(EventId = 3007, Level = LogLevel.Information, Message = "Workflow started: InstanceId={InstanceId}, BusinessId={BusinessId}")]
     private partial void LogWorkflowInstanceStarted(Guid instanceId, string businessId);
 
@@ -370,6 +374,10 @@ public partial class WorkflowInstance
     [LoggerMessage(EventId = 1117, Level = LogLevel.Warning,
         Message = "Compensation walk for scope {ScopeId} aborted: {Reason}")]
     private partial void LogCompensationWalkAborted(Guid? scopeId, string reason);
+
+    [LoggerMessage(EventId = 1119, Level = LogLevel.Information,
+        Message = "Compensation throw {ThrowerActivityInstanceId} waits for the running walk of scope {ScopeId}")]
+    private partial void LogCompensationThrowQueued(Guid throwerActivityInstanceId, Guid? scopeId);
 
     [LoggerMessage(EventId = 1118, Level = LogLevel.Information,
         Message = "Aborting {Count} descendant compensation walk(s) for outer transaction {TxInstanceId}")]

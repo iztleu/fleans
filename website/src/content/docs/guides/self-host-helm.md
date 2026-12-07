@@ -29,13 +29,13 @@ render plain manifests for GitOps instead, see
 ## 1. Download the chart
 
 ```bash
-gh release download v0.15.0 --repo nightBaker/fleans -p 'fleans-*.tgz'
+gh release download v1.0.1-beta --repo nightBaker/fleans -p 'fleans-*.tgz'
 ```
 
 Or via curl:
 
 ```bash
-curl -LO https://github.com/nightBaker/fleans/releases/download/v0.15.0/fleans-0.15.0.tgz
+curl -LO https://github.com/nightBaker/fleans/releases/download/v1.0.1-beta/fleans-1.0.1-beta.tgz
 ```
 
 :::note[OCI publishing is deferred]
@@ -48,15 +48,15 @@ then, the GitHub-Release-asset path is the supported install vector.
 
 The release pipeline signs both the chart tarball (as a blob) and every container image (by manifest digest). Run two checks before `helm install`:
 
-**1. Verify the helm chart tarball.** Download `fleans-0.15.0.tgz`, `fleans-0.15.0.tgz.sig`, and `fleans-0.15.0.tgz.crt` from the same GitHub Release, then:
+**1. Verify the helm chart tarball.** Download `fleans-1.0.1-beta.tgz`, `fleans-1.0.1-beta.tgz.sig`, and `fleans-1.0.1-beta.tgz.crt` from the same GitHub Release, then:
 
 ```bash
 cosign verify-blob \
-  --certificate fleans-0.15.0.tgz.crt \
-  --signature   fleans-0.15.0.tgz.sig \
+  --certificate fleans-1.0.1-beta.tgz.crt \
+  --signature   fleans-1.0.1-beta.tgz.sig \
   --certificate-identity-regexp "https://github.com/nightBaker/fleans/.github/workflows/release.yml@refs/tags/v.*" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  fleans-0.15.0.tgz
+  fleans-1.0.1-beta.tgz
 ```
 
 **2. Verify each container image.** The chart pulls `fleans-api` (for the `core`, `worker` and `api` Deployments), `fleans-web` and `fleans-mcp`, plus `ghcr.io/nightbaker/fleans-plugins` when `plugins.enabled=true` (released from the separate [fleans-plugins](https://github.com/nightBaker/fleans-plugins) repository). The loop also checks `fleans-worker`, which the chart does not use but the Compose bundle does:
@@ -66,7 +66,7 @@ for SVC in api web worker mcp; do
   cosign verify \
     --certificate-identity-regexp "https://github.com/nightBaker/fleans/.github/workflows/release.yml@refs/tags/v.*" \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-    ghcr.io/nightbaker/fleans-$SVC:0.15.0
+    ghcr.io/nightbaker/fleans-$SVC:1.0.1-beta
 done
 ```
 
@@ -75,9 +75,10 @@ For production Kubernetes installs, the recommended enforcement is the Sigstore 
 ## 2. Quick install
 
 ```bash
-helm install fleans ./fleans-0.15.0.tgz \
+helm install fleans ./fleans-1.0.1-beta.tgz \
   --namespace fleans \
-  --create-namespace
+  --create-namespace \
+  --set auth.allowAnonymous=true
 
 kubectl wait --for=condition=ready pod \
   -l app.kubernetes.io/instance=fleans \
@@ -87,6 +88,11 @@ kubectl port-forward -n fleans svc/fleans-web 8080:8080
 ```
 
 Open [http://localhost:8080](http://localhost:8080) — the admin UI loads.
+
+`auth.allowAnonymous=true` runs this evaluation install without authentication. The chart
+refuses to render with neither `auth.authority` nor that flag, so an unauthenticated cluster is
+always a choice someone made; for anything beyond a trial set up
+[authentication](#authentication-oidc-for-the-admin-ui-jwt-for-rest--mcp) instead.
 Tear down at any time with `helm uninstall fleans -n fleans`.
 
 ### What the chart deploys
@@ -164,9 +170,12 @@ on the install command line via `--set` or pass a `-f my-values.yaml` overlay.
 | `postgres.persistentVolume.size` | `8Gi` | Size the PVC. |
 | `redis.enabled` | `true` | Needed while `clustering.provider`, `reminders.provider` or `streaming.provider` is `Redis` (the defaults). Set `false` once none is — see [Running without Redis](#running-without-redis). |
 | `redis.image.tag` | `"7-alpine"` | Pinned. |
-| `redis.persistentVolume.enabled` | `false` | Off by default. Redis writes its AOF file, but without this volume the file lives in the container, so a Redis pod restart loses the membership table, every pending BPMN timer and undelivered stream events. Turn it on, or move reminders and streams off Redis, in production — see [Redis durability](#redis-durability). |
-| `auth.authority` | `""` | OIDC issuer URL, stamped on the Web, core, `api` and `mcp` pods. Leaving empty disables auth everywhere. |
-| `auth.clientId` | `""` | Web admin UI OIDC client ID. |
+| `redis.persistentVolume.enabled` | `false` | Off by default. Redis writes its AOF file, but without this volume the file lives in an `emptyDir`, which survives a Redis container restart but not a deleted or rescheduled pod, which loses the membership table, every pending BPMN timer and undelivered stream events. Turn it on, or move reminders and streams off Redis, in production — see [Redis durability](#redis-durability). |
+| `redis.password` / `redis.existingSecret` | `""` | The bundled Redis requires a password. Empty: the chart generates one into the `<fullname>-redis` Secret and keeps it on upgrade. `existingSecret` names a Secret with key `redis-password`. No commas, quotes or whitespace in the password. |
+| `networkPolicy.enabled` | `true` | NetworkPolicies that admit only the release's pods to Redis, PostgreSQL and the silos' Orleans ports (HTTP stays open). Needs a CNI that enforces NetworkPolicy. |
+| `auth.authority` | `""` | OIDC issuer URL, stamped on the Web, core, worker, `api` and `mcp` pods. |
+| `auth.allowAnonymous` | `false` | `true` runs without authentication while `auth.authority` is empty. With both unset the chart fails to render. |
+| `auth.clientId` | `""` | Web admin UI OIDC client ID. Required with `auth.authority` while `web.enabled=true`. |
 | `auth.clientSecretExistingSecret` | `""` | Reference a `Secret` with key `client-secret`. **Use this in production.** |
 | `auth.clientSecret` | `""` | Inline OIDC client secret. **Not recommended for production.** |
 | `assistant.endpoint` | `""` | Base URL of an [assistant backend](/fleans/reference/assistant-backend-contract/) for the editor's AI panel (`Fleans__Assistant__Endpoint` on the Web pod). Empty hides the panel. Fleans does not deploy a backend. |
@@ -229,14 +238,25 @@ kubectl create secret generic fleans-pg \
 
 Keep `Maximum Pool Size` in the string. Without it, each pod's pool can grow to 100 connections, and a few replicas exhaust the server's `max_connections`. Size it with the [connection budget](/fleans/reference/persistence/#connection-budget). The chart does not check an external server's limit.
 
-The Postgres user needs `CREATE TABLE` on first boot (for migrations), then
-only `INSERT/UPDATE/SELECT/DELETE` thereafter.
+The Postgres user needs DDL rights on the schema at every start, not only on first boot: each
+process applies the migrations at startup, the read model creates its monthly partitions
+(`CREATE TABLE … PARTITION OF`) on start and ahead of time, and purges drop old ones. Give the
+Fleans user ownership of its schema; a role limited to `INSERT/UPDATE/SELECT/DELETE` fails at
+startup.
 
 ### Redis durability
 
+:::note[Since v1.0.1-beta]
+The chart mounts an `emptyDir` at `/data` when `redis.persistentVolume.enabled=false`. The v1.0.0-beta
+chart mounts nothing there; the Redis image's `/data` belongs to UID 999 while the pod runs as UID
+1000, so Redis may fail to create its AOF directory and restart in a loop. On v1.0.0-beta set
+`redis.persistentVolume.enabled=true`, or move reminders and streams off Redis.
+:::
+
 On a default install the bundled Redis holds the Orleans membership table, every pending
-BPMN timer and the stream queues, with no volume (`redis.persistentVolume.enabled=false`).
-A Redis pod restart — eviction, node drain, OOM kill — then loses the pending timers and
+BPMN timer and the stream queues, in an `emptyDir` (`redis.persistentVolume.enabled=false`).
+A Redis container restart (an OOM kill) keeps it, but a pod that is deleted or moved — eviction,
+node drain, an upgrade that replaces the pod — loses the pending timers and
 undelivered stream events: the instances waiting on them stall, and nothing registers the
 timers again. Before production, do one of:
 
@@ -296,13 +316,14 @@ clustering:
 
 Create the database first; Fleans creates its tables on first boot. While the membership
 database is unreachable no silo can join and none can be declared dead, so give it the same
-availability as the workflow database. Custom worker hosts must use the same provider.
+availability as the workflow database. Custom-task workers don't join the cluster, so they need
+none of this.
 
 `clustering.kubernetes.enabled` (on by default) turns on Orleans Kubernetes hosting: when a silo
 pod is deleted — scale-down, eviction, node loss — the silo is removed from membership at once,
 and grain calls stop routing to it. The chart grants the silo pods' ServiceAccount `get`, `list`,
 `watch` and `patch` on `pods` in the release namespace, labels them `orleans/serviceId` /
-`orleans/clusterId`, and names the silo Deployments `core-<release>` / `worker-<release>`: with
+`orleans/clusterId`, and names the silo Deployments `core-<fullname>` / `worker-<fullname>` ([`<fullname>`](#what-the-chart-deploys)): with
 Kubernetes hosting the pod name is the silo name, and Fleans reads the silo's role from its
 prefix. Turn it off (`false`) if your cluster forbids that Role; membership then falls back to
 Orleans' probe-based failure detection.
@@ -310,10 +331,10 @@ Orleans' probe-based failure detection.
 ### REST API apart from the silos
 
 By default the `core` silo also serves the REST API, so adding REST capacity adds silos.
-`api.enabled=true` adds a `<release>-api` Deployment and Service: the same `fleans-api` image
+`api.enabled=true` adds a `<fullname>-api` Deployment and Service: the same `fleans-api` image
 with `Fleans__Role=Api`, which runs as an Orleans client with no grains. Scale it on requests per
 second with `api.replicas`, and point REST clients (and your ingress, if you expose the API) at
-the `<release>-api` Service. It joins the cluster through the same membership table as
+the `<fullname>-api` Service. It joins the cluster through the same membership table as
 `web` and `mcp`.
 
 ```yaml
@@ -399,7 +420,11 @@ extraEnv:
 
 The chart wires the Web pods' env from this `Secret`. The core, `api` and `mcp` pods get
 `auth.authority` too and then require JWT bearer tokens — audience `fleans-api` for REST,
-`fleans-mcp` for MCP, so have your IdP issue both. With auth on, the `plugins` worker needs a
+`fleans-mcp` for MCP, so have your IdP issue both. The chart has no audience value; an
+`Authentication__Audience` in `extraEnv` changes the REST and the MCP audience together.
+`auth.authority` must be reachable from the pods **and** equal to the tokens' `iss` claim — an IdP
+known by a public URL outside the cluster and an internal one inside is the most common reason for
+`401 invalid_token`; see [Issuer and reachability](/fleans/reference/authentication/#issuer-and-reachability). With auth on, the `plugins` worker needs a
 token as well: set `Fleans__ExternalTaskWorker__AccessToken` in `plugins.env`.
 
 The admin UI honours forwarded headers only from the addresses in
@@ -486,17 +511,25 @@ imagePullSecrets:
 
 What a default install leaves open, and what it hardens:
 
-- **Authentication is off** while `auth.authority` is empty. The REST API, the gRPC
-  external-task endpoint, the MCP server and the admin UI then accept anonymous requests,
+- **Authentication is a required choice.** The chart renders only with `auth.authority`
+  set, or with `auth.allowAnonymous=true`. In the anonymous mode the REST API, the gRPC
+  external-task endpoint, the MCP server and the admin UI accept anonymous requests,
   and every [role check](/fleans/reference/authorization/) allows everyone. `/health` and
   `/alive` are anonymous in every mode. The Orleans Dashboard is not served at all until the
   admin UI has OIDC configured.
 - **Nothing is exposed outside the cluster**: every Service is `ClusterIP`, and the optional
   Ingress routes only to the admin UI. Expose the REST API with your own Ingress or Gateway
   rule to `<fullname>-core` (or `<fullname>-api`).
-- **The bundled Redis has no password**, and the chart creates no `NetworkPolicy`: any pod in
-  the cluster can reach Redis, PostgreSQL and the silos' Orleans ports, and Orleans traffic
-  between pods is not encrypted. Add a `NetworkPolicy` that admits only the release's pods.
+- **The bundled Redis requires a password**, generated into the `<fullname>-redis` Secret
+  unless you set `redis.password` or `redis.existingSecret`.
+- **NetworkPolicies** (`networkPolicy.enabled`, on by default) admit only the release's pods
+  to Redis, PostgreSQL and the silos' Orleans ports; the HTTP ports stay reachable. They work
+  only on a CNI that enforces NetworkPolicy (Calico, Cilium, most managed clusters; not
+  kind's or minikube's default). Orleans traffic between pods is not encrypted and the
+  Orleans ports have no authentication of their own: on a cluster without NetworkPolicy
+  enforcement, or where the pod network is not trusted, any pod that reaches a silo's gateway
+  port can call grains directly, past the REST API's role checks. Run Fleans in its own
+  namespace on an enforcing CNI, or add a service mesh with mTLS.
 - **The bundled PostgreSQL** gets a random password in the `<fullname>-postgres` Secret,
   unless you set `postgres.password` or `postgres.existingSecret`.
 - **Pods are hardened**: every pod runs as UID 1000 (`runAsNonRoot`), with
@@ -546,7 +579,7 @@ helm rollback fleans <REVISION> -n fleans
   Deployment (e.g. a hand-written manifest). Name the Deployment `core-…` / `worker-…`, or set
   `clustering.kubernetes.enabled=false`.
 - **Kubernetes hosting logs `Forbidden` / insufficient permissions.** The silo ServiceAccount
-  lacks the pod Role — check `kubectl auth can-i watch pods --as=system:serviceaccount:<ns>:<release>-silo`.
+  lacks the pod Role — check `kubectl auth can-i watch pods --as=system:serviceaccount:<ns>:<fullname>-silo` (`prod-fleans-silo` for `helm install prod`).
 - **HPA fights Orleans placement.** Orleans grains stick to silos; an HPA
   scaling Core or Worker silos in/out can churn placement. Set
   `core.replicas` / `worker.replicas` explicitly for stable workloads.
@@ -564,5 +597,5 @@ helm rollback fleans <REVISION> -n fleans
   validation, the cookie + bearer flows.
 - [Streaming](/fleans/reference/streaming/) — Kafka provider configuration
   and production-readiness caveat.
-- [Cutting a Release](https://github.com/nightBaker/fleans/blob/main/docs/runbooks/release.md) —
-  maintainer runbook for publishing a new chart tarball.
+- [Releases](https://github.com/nightBaker/fleans/releases) — every release's signed chart tarball
+  and notes.

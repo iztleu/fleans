@@ -79,6 +79,9 @@ public class WorkflowInstanceState
     [field: NonSerialized]
     private HashSet<Guid>? _activeEntryIds;
 
+    [field: NonSerialized]
+    private Dictionary<Guid, List<ActivityInstanceEntry>>? _entriesByScope;
+
     private Dictionary<Guid, ActivityInstanceEntry> EntriesById
     {
         get
@@ -193,6 +196,17 @@ public class WorkflowInstanceState
     [Id(32)]
     public List<MigrationRecord> Migrations { get; private set; } = [];
 
+    /// <summary>
+    /// The last <see cref="MessageDeliveriesKeptPerListener"/> message deliveries each listener
+    /// applied, by the correlation grain's operation id (#1155). A delivery whose call failed after
+    /// the instance applied it is retried with the same id; finding it here, the instance
+    /// acknowledges the retry instead of firing a non-interrupting boundary or event sub-process
+    /// again. The oldest row of a listener goes when a newer delivery is recorded; rows of finished
+    /// hosts are pruned with finished history. In-memory — excluded from EF Core schema.
+    /// </summary>
+    [Id(33)]
+    public List<AppliedMessageDelivery> AppliedMessageDeliveries { get; private set; } = [];
+
     // ── Pending external events (issue #657) ────────────────────────────────────────
 
     public void AddPendingOperation(string opKey, PendingExternalEventPayload payload)
@@ -219,6 +233,35 @@ public class WorkflowInstanceState
         => AppliedOperations.TryGetValue(opKey, out result);
 
     public bool HasPendingOperation(string opKey) => PendingOperations.ContainsKey(opKey);
+
+    /// <summary>
+    /// How many applied deliveries a listener remembers: a repeat still finds its record after this
+    /// many minus one later messages to the same listener (a multiple boundary's messages share one).
+    /// </summary>
+    public const int MessageDeliveriesKeptPerListener = 10;
+
+    public void RecordMessageDelivery(Guid hostActivityInstanceId, string activityId, string operationId)
+    {
+        var listener = AppliedMessageDeliveries
+            .Where(d => d.HostActivityInstanceId == hostActivityInstanceId && d.ActivityId == activityId)
+            .ToList();
+        foreach (var oldest in listener.Take(listener.Count - MessageDeliveriesKeptPerListener + 1))
+            AppliedMessageDeliveries.Remove(oldest);
+        AppliedMessageDeliveries.Add(new AppliedMessageDelivery(hostActivityInstanceId, activityId, operationId));
+    }
+
+    public bool IsMessageDeliveryApplied(Guid hostActivityInstanceId, string activityId, string operationId)
+        => AppliedMessageDeliveries.Any(d =>
+            d.HostActivityInstanceId == hostActivityInstanceId
+            && d.ActivityId == activityId
+            && d.OperationId == operationId);
+
+    /// <summary>
+    /// Drops the delivery records of hosts no longer active (pruned at snapshots, like finished
+    /// entries): any delivery to such a host is stale whether or not its row is left.
+    /// </summary>
+    public int RemoveMessageDeliveriesOfFinishedHosts()
+        => AppliedMessageDeliveries.RemoveAll(d => d.HostActivityInstanceId != Id && !HasActiveEntry(d.HostActivityInstanceId));
 
     public IEnumerable<ActivityInstanceEntry> GetActiveActivities()
         => ActiveEntryIds.Select(id => EntriesById[id]);
@@ -250,7 +293,30 @@ public class WorkflowInstanceState
         => EntriesById.GetValueOrDefault(activityInstanceId);
 
     public List<ActivityInstanceEntry> GetEntriesInScope(Guid scopeId)
-        => Entries.Where(e => e.ScopeId == scopeId).ToList();
+    {
+        if (_entriesByScope is null)
+        {
+            _entriesByScope = new();
+            foreach (var entry in Entries)
+                IndexScopeEntry(_entriesByScope, entry);
+        }
+
+        return _entriesByScope.TryGetValue(scopeId, out var entries) ? entries.ToList() : [];
+    }
+
+    private static void IndexScopeEntry(
+        Dictionary<Guid, List<ActivityInstanceEntry>> index, ActivityInstanceEntry entry)
+    {
+        if (entry.ScopeId is not { } scopeId)
+            return;
+
+        if (!index.TryGetValue(scopeId, out var entries))
+        {
+            entries = [];
+            index.Add(scopeId, entries);
+        }
+        entries.Add(entry);
+    }
 
     internal IReadOnlyDictionary<Guid, ActivityInstanceEntry> GetEntriesByIdCache() => EntriesById;
 
@@ -272,6 +338,7 @@ public class WorkflowInstanceState
             Entries.RemoveAll(removed.Contains);
             _entriesById = null;
             _activeEntryIds = null;
+            _entriesByScope = null;
         }
 
         if (removed.Count > 0 || conditionResults > 0)
@@ -431,19 +498,23 @@ public class WorkflowInstanceState
 
     public void AddEntries(IEnumerable<ActivityInstanceEntry> entries)
     {
-        if (_entriesById != null)
+        if (_entriesById is null && _entriesByScope is null)
         {
-            var entriesList = entries.ToList();
-            Entries.AddRange(entriesList);
-            foreach (var entry in entriesList)
+            Entries.AddRange(entries);
+            return;
+        }
+
+        var added = entries.ToList();
+        Entries.AddRange(added);
+        foreach (var entry in added)
+        {
+            if (_entriesById is not null)
             {
                 _entriesById[entry.ActivityInstanceId] = entry;
                 _activeEntryIds!.Add(entry.ActivityInstanceId);
             }
-        }
-        else
-        {
-            Entries.AddRange(entries);
+            if (_entriesByScope is not null)
+                IndexScopeEntry(_entriesByScope, entry);
         }
     }
 
@@ -705,6 +776,9 @@ public class WorkflowInstanceState
         ActiveCompensationWalks[scopeId ?? Guid.Empty] = walk;
     }
 
+    public void QueueCompensationThrow(Guid? scopeId, QueuedCompensationThrow queued)
+        => GetCompensationWalk(scopeId)?.Queue(queued);
+
     public void ClearCompensationWalk(Guid? scopeId)
     {
         ActiveCompensationWalks.Remove(scopeId ?? Guid.Empty);
@@ -739,3 +813,13 @@ public class WorkflowInstanceState
     public bool HasActiveCompensationHandler(Guid handlerInstanceId)
         => ActiveEntryIds.Contains(handlerInstanceId);
 }
+
+/// <summary>
+/// A message delivery a subscription — <paramref name="HostActivityInstanceId"/> (the instance id
+/// for a root event sub-process) + <paramref name="ActivityId"/> — applied (#1155).
+/// </summary>
+[GenerateSerializer]
+public sealed record AppliedMessageDelivery(
+    [property: Id(0)] Guid HostActivityInstanceId,
+    [property: Id(1)] string ActivityId,
+    [property: Id(2)] string OperationId);

@@ -1,3 +1,4 @@
+using Fleans.Application.Effects;
 using Fleans.Application.Placement;
 using Fleans.Domain;
 using Fleans.Domain.States;
@@ -134,9 +135,10 @@ public partial class MessageCorrelationGrain : Grain, IMessageCorrelationGrain
         }
     }
 
-    public async ValueTask<bool> DeliverMessage(ExpandoObject variables)
+    public async ValueTask<bool> DeliverMessage(ExpandoObject variables, string? operationId = null)
     {
         var grainKey = this.GetPrimaryKeyString();
+        operationId ??= $"message:{Guid.NewGuid()}";
         MessageSubscription subscription;
         bool attemptedBefore;
 
@@ -148,6 +150,12 @@ public partial class MessageCorrelationGrain : Grain, IMessageCorrelationGrain
                 case MessageSubscriptionStatus.Empty:
                     LogDeliveryNoMatch(grainKey);
                     return false;
+
+                // A repeat of the delivery that failed after its instance applied it and moved on to
+                // the subscriber it buffered meanwhile (#1171): delivered, and not to that subscriber.
+                case MessageSubscriptionStatus.Subscribed when _state.State.AppliedOperationId == operationId:
+                    LogRepeatAcknowledged(grainKey, operationId);
+                    return true;
 
                 case MessageSubscriptionStatus.Subscribed:
                     subscription = _state.State.Subscription!;
@@ -184,23 +192,56 @@ public partial class MessageCorrelationGrain : Grain, IMessageCorrelationGrain
             _mutex.Release();
         }
 
-        var workflowInstance = _grainFactory.GetGrain<IWorkflowInstanceGrain>(subscription.WorkflowInstanceId);
-
         bool consumed;
         try
         {
-            consumed = await workflowInstance.HandleMessageDelivery(
-                subscription.ActivityId, subscription.HostActivityInstanceId, variables);
+            // A transient failure is retried with the same operation id: if the failed attempt
+            // applied the message, the instance acknowledges the retry instead of applying it again,
+            // so a non-interrupting boundary fires once (#1155). Three attempts keep the grain in
+            // Delivering, where a concurrent send to the key is refused, for well under a second.
+            consumed = await _grainFactory.CallWithRetry<IWorkflowInstanceGrain, bool>(
+                subscription.WorkflowInstanceId, operationId,
+                async instance =>
+                {
+                    try
+                    {
+                        return await instance.HandleMessageDelivery(
+                            operationId, subscription.ActivityId, subscription.HostActivityInstanceId, variables);
+                    }
+                    catch
+                    {
+                        // The failed attempt may have applied the message, and the record of it may
+                        // be pruned before the retry (a catch's host finished): the retry's "not
+                        // consumed" then still counts as delivered, as for an earlier failed call.
+                        attemptedBefore = true;
+                        throw;
+                    }
+                },
+                maxAttempts: 3);
         }
         catch (Exception)
         {
             await _mutex.WaitAsync();
             try
             {
+                // A subscribe the same instance buffered meanwhile means it applied the message: it
+                // persists a transition before subscribing, and it runs no other turn during this
+                // call. So that subscriber (the next catch on this key, a re-armed listener) replaces
+                // the one the message went to, as after a delivery that succeeds, and a repeat of
+                // this operation is acknowledged instead of delivered to it (#1171). Any other failure
+                // keeps the subscription the message went to.
+                var applied = _state.State.Pending is { } pending
+                              && pending.Subscription.WorkflowInstanceId == subscription.WorkflowInstanceId;
+                if (applied)
+                {
+                    _state.State.Subscription = _state.State.Pending!.Subscription;
+                    _state.State.DeliveryAttempted = false;
+                    _state.State.AppliedOperationId = operationId;
+                }
                 _state.State.Status = MessageSubscriptionStatus.Subscribed;
                 _state.State.Pending = null;
                 await _state.WriteStateAsync();
-                LogDeliveryFailedRestored(grainKey);
+                LogDeliveryFailedRestored(grainKey, applied);
             }
             finally
             {
@@ -219,6 +260,7 @@ public partial class MessageCorrelationGrain : Grain, IMessageCorrelationGrain
                 _state.State.Status = MessageSubscriptionStatus.Subscribed;
                 _state.State.Pending = null;
                 _state.State.DeliveryAttempted = false;
+                _state.State.AppliedOperationId = null;
                 await _state.WriteStateAsync();
                 LogPendingMaterialized(grainKey);
                 pendingMaterialized = true;
@@ -228,6 +270,7 @@ public partial class MessageCorrelationGrain : Grain, IMessageCorrelationGrain
                 _state.State.Subscription = null;
                 _state.State.Status = MessageSubscriptionStatus.Empty;
                 _state.State.DeliveryAttempted = false;
+                _state.State.AppliedOperationId = null;
                 await _state.ClearStateAsync();
                 pendingMaterialized = false;
             }
@@ -284,8 +327,12 @@ public partial class MessageCorrelationGrain : Grain, IMessageCorrelationGrain
     private partial void LogPendingMaterialized(string grainKey);
 
     [LoggerMessage(EventId = 9008, Level = LogLevel.Warning,
-        Message = "Message correlation '{GrainKey}': delivery failed, restored Subscribed, pending dropped")]
-    private partial void LogDeliveryFailedRestored(string grainKey);
+        Message = "Message correlation '{GrainKey}': delivery failed, restored Subscribed (applied by the instance, so subscribed to what it buffered meanwhile: {Applied})")]
+    private partial void LogDeliveryFailedRestored(string grainKey, bool applied);
+
+    [LoggerMessage(EventId = 9030, Level = LogLevel.Information,
+        Message = "Message correlation '{GrainKey}': repeat of operation {OperationId}, which the instance applied before its delivery failed; acknowledged without delivering it")]
+    private partial void LogRepeatAcknowledged(string grainKey, string operationId);
 
     [LoggerMessage(EventId = 9009, Level = LogLevel.Warning,
         Message = "Message correlation '{GrainKey}': crash recovery — reverted Delivering to Subscribed")]

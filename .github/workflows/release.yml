@@ -220,11 +220,28 @@ jobs:
       - name: Post-process compose bundle
         # Aspire emits a compose bundle with empty .env placeholders and random-host-port
         # mappings, which gives end users a broken first-run experience. The script fills
-        # in version-pinned image refs, sane container/host port defaults, and randomly
-        # generated secrets so `docker compose up -d` works out of the box.
+        # in version-pinned image refs and sane container/host port defaults, and adds
+        # init-env.sh, which generates the passwords on the operator's machine.
         run: |
           set -euo pipefail
           ./scripts/postprocess-compose-bundle.sh out/compose "${{ needs.setup.outputs.version }}"
+
+      - name: Check the bundle ships no passwords and needs init-env.sh
+        # The zip is a public release asset (#1184): a password in it is everyone's password.
+        run: |
+          set -euo pipefail
+          cd out/compose
+          if grep -E '^(ORLEANS_REDIS_PASSWORD|POSTGRES_PASSWORD)=.+' .env; then
+            echo "::error::the compose bundle ships a password in .env"; exit 1
+          fi
+          if docker compose config >/dev/null 2>&1; then
+            echo "::error::the bundle starts without passwords"; exit 1
+          fi
+          # On a copy: the zipped .env must stay without passwords.
+          cp -r . "$RUNNER_TEMP/bundle-check"
+          cd "$RUNNER_TEMP/bundle-check"
+          ./init-env.sh
+          docker compose config >/dev/null
 
       - name: Zip the compose bundle
         run: |
@@ -264,7 +281,7 @@ jobs:
           version: v3.15.0
 
       - name: Lint helm chart
-        run: helm lint charts/fleans
+        run: helm lint charts/fleans --set auth.allowAnonymous=true
 
       - name: Smoke render with all components enabled
         run: |
@@ -278,6 +295,7 @@ jobs:
           # the same shape — the prior deep-diff was checking an alignment
           # that did not exist (see tests/manual/42-release-pipeline/test-plan.md).
           helm template fleans charts/fleans \
+            --set auth.allowAnonymous=true \
             --set worker.enabled=true \
             --set plugins.enabled=true \
             > /tmp/helm-rendered.yaml

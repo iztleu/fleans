@@ -35,7 +35,7 @@ The lifecycle states are `Created → Claimed ⇆ Created → Claimed → Comple
 |---|---|---|---|
 | Created | `POST /UserTasks/{id}/claim` (auth ok) | Claimed | yes — see [Who can claim?](#who-can-claim) |
 | Claimed | `POST /UserTasks/{id}/claim` (different *or* same user, auth ok) | Claimed (overwritten) | yes — see [Who can claim?](#who-can-claim) — **no first-claim-wins; see [Limitations](#limitations--roadmap)** |
-| Claimed | `POST /UserTasks/{id}/unclaim` | Created | **no** — any caller; see [Who can unclaim?](#who-can-unclaim) |
+| Claimed | `POST /UserTasks/{id}/unclaim` | Created | with authentication on: the user holding the claim, or an operator; see [Who can unclaim?](#who-can-unclaim) |
 | Claimed | `POST /UserTasks/{id}/complete` (with `expectedOutputs`) | Completed | yes — caller must equal `claimedBy` |
 | Completed | (terminal) | — | — |
 | Created / Claimed | `POST /UserTasks/{id}/fail`, or an error boundary on the task | Failed (terminal) | — |
@@ -54,6 +54,9 @@ If the engine cannot register a user task because of a transient cluster or stor
 A minimal user task with required-output declarations:
 
 ```xml
+<!-- Requires on <bpmn:definitions>:
+     xmlns:camunda="http://camunda.org/schema/1.0/bpmn"
+     xmlns:fleans="https://fleans.io/schema/bpmn/1.0" -->
 <bpmn:userTask id="Approval" name="Approve request"
                camunda:assignee="alice">
   <bpmn:extensionElements>
@@ -169,9 +172,9 @@ Before PR #619 (v0.5.0+), `candidateGroups` was filter-only on `GET /UserTasks?c
 
 #### Who can unclaim?
 
-> **⚠️ Unclaim is not authorization-gated.** `POST /UserTasks/{id}/unclaim` accepts any caller and resets the task to `Created`. The caller does not need to be the original `claimedBy` user, the assignee, or a member of any candidate group / list. After unclaim, the task is up for grabs again — anyone within the [Who can claim?](#who-can-claim) rules can re-claim it.
+> **Unclaim is for the claim holder.** With authentication on, `POST /UserTasks/{id}/unclaim` succeeds for the user who holds the claim and for callers with the `operator` or `admin` role; anyone else gets `403`. `/fail` follows the same rule, and `/cancel` needs `operator` or `admin`.
 >
-> **Where to enforce.** Gate unclaim in your front-end (only show the "Release task" button to the user who currently owns the claim) and / or in an API gateway in front of the Fleans API. Do not rely on the engine to refuse cross-user unclaims.
+> **Without authentication** (`Authentication:AllowAnonymous`, development) the engine has no identity to compare with, so any caller can unclaim, fail or cancel a task. Do not expose such a deployment to users you do not trust.
 
 > **Unclaim accepts any state.** Calling `POST /UserTasks/{id}/unclaim` on a task that is already `Created` returns 200 with no observable change — the engine has no `state == Claimed` precondition on unclaim. UI surfaces should hide the "Release task" button when the task is unclaimed, but the API will not reject the call. Calling unclaim on a `Completed` task returns 404 (the task is no longer in the active registry).
 
@@ -196,7 +199,9 @@ curl -X POST http://localhost:8081/UserTasks/{activityInstanceId}/complete \
 # 200 OK
 ```
 
-The caller must equal the current `claimedBy`; a mismatch is also 409 (`"Task is claimed by alice, not bob"`), and so is completing a task nobody has claimed (`"Task must be claimed before completing"`).
+The declared outputs are also the only variables `complete` accepts: a name that is not declared is refused with 409 (`"Variables not declared as task outputs: amount"`), so a form cannot overwrite other process variables such as one a later gateway decides on. A task without `<fleans:expectedOutputs>` accepts any variables.
+
+The caller must equal the current `claimedBy`; a mismatch is also 409 (`"Task is claimed by another user"`), and so is completing a task nobody has claimed (`"Task must be claimed before completing"`).
 
 ### Output variables and downstream consumption
 
@@ -243,7 +248,7 @@ Regression home: [`UserTaskLifecycleTests`](https://github.com/nightBaker/fleans
 
 ### Cancellation: `POST /UserTasks/{id}/cancel`
 
-Marks the user-task activity terminal with `ActivityCancelled` and cleans up the active-task registry entry. Unlike `/fail`, no error boundary fires — cancellation is the "stop without surfacing as a fault" path, suitable for "user is no longer needed" scenarios where workflow logic should continue regardless.
+Marks the user-task activity terminal with `ActivityCancelled` and cleans up the active-task registry entry. Unlike `/fail`, no error boundary fires — cancellation is the "stop without surfacing as a fault" path. The branch **ends at the cancelled task**: no outgoing flow is taken, and the rest of the process never sees that branch arrive (a parallel join after it waits forever). If the process should carry on without the person, don't cancel: complete the task with a status variable (for example `{"approved": null, "skipped": true}`) and route on it with a gateway, or model the timeout or withdrawal as an interrupting boundary event with its own outgoing path.
 
 ```bash
 curl -X POST http://localhost:8081/UserTasks/{activityInstanceId}/cancel \
@@ -269,9 +274,9 @@ The full error-handling pattern is covered in the [Error Handling guide](/fleans
 ## Limitations & roadmap
 
 - **Several attributes are not supported.** See the *Recognised attributes* table above (currently `camunda:formKey`, `dueDate`, and the Camunda-export `zeebe:assignmentDefinition`). The parser does not read them; they can stay in your BPMN, but nothing at runtime uses them.
-- **Unclaim accepts any caller.** Enforce ownership in your front-end / gateway. Do not rely on the engine to refuse cross-user unclaims.
+- **A `user` lists only its own tasks.** With authentication on, `GET /UserTasks` shows a caller with only the `user` role the tasks assigned or offered to it (or to one of its groups with `candidateGroup`). Tasks with no assignee and no candidates appear only in an operator's list.
 - **Claim is not exclusive.** Any caller authorized per [Who can claim?](#who-can-claim) can `claim` a task that is already in the `Claimed` state; the previous `claimedBy` is silently overwritten without a 409 or a domain event distinguishing it from a fresh claim. If your workflow needs first-claim-wins semantics, enforce it in the front-end / API gateway by gating `claim` calls on `task.state == "Created"` from the read model.
-- **No first-class reassignment endpoint.** Use `unclaim` followed by `claim` from the new owner — but remember unclaim is unauthenticated at the engine level.
+- **No first-class reassignment endpoint.** Use `unclaim` (by the claim holder or an operator) followed by `claim` from the new owner.
 - **No built-in form rendering.** `formKey` is not read. Your UI provides the form; the engine only enforces `expectedOutputs`.
 
 ## Best practices
@@ -279,5 +284,6 @@ The full error-handling pattern is covered in the [Error Handling guide](/fleans
 - **Pair `assignee` with `candidateUsers` for fall-through.** A primary owner plus a backup pool keeps the task moveable when the primary is unavailable.
 - **Idempotent UI.** A user clicking "Submit" twice should be safe; the second call returns 404 because the completed task is no longer in the registry, but your UI should not double-post side effects.
 - **Surface `activityInstanceId` to consumers.** It is the only key the lifecycle endpoints accept — your task-list UI and any worker that wants to programmatically nudge a task must persist it.
+- **Subscribe instead of polling.** *Since v1.0.0-beta:* your backend can receive `UserTaskCreated`, `UserTaskAssigned`, `UserTaskCompleted` and the instance's outcome as they happen over a gRPC stream — see [Lifecycle events](/fleans/guides/lifecycle-events/).
 - **Batch polling at the `Read` rate-limit budget.** `GET /UserTasks` is on the `Read` policy; bulk-polling clients should respect that budget rather than hammering per-user endpoints.
 - **Validate on the server.** `expectedOutputs` is the engine's contract; do not skip it just because your UI also validates — a stray API client should not be able to complete a task without the required variables.

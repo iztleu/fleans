@@ -170,6 +170,13 @@ public record TimerCycleUpdated(
     [property: Id(2)] Activities.TimerDefinition? RemainingCycle,
     [property: Id(3)] DateTimeOffset? FiredDueAt = null) : WorkflowEvent;
 
+// A message delivery a subscription applied, by the correlation grain's operation id, so a retry of
+// a delivery whose call failed after it applied is acknowledged instead of applied again (#1155).
+[GenerateSerializer, Alias("ev.MessageDeliveryApplied")]
+public record MessageDeliveryApplied(
+    [property: Id(0)] Guid HostActivityInstanceId, [property: Id(1)] string ActivityId,
+    [property: Id(2)] string OperationId) : WorkflowEvent;
+
 // Conditional event watchers
 [GenerateSerializer, Alias("ev.ConditionalWatcherRegistered")]
 public record ConditionalWatcherRegistered(
@@ -196,6 +203,16 @@ public record CompensationWalkStarted(
     [property: Id(1)] string? TargetActivityRef,
     [property: Id(2)] int HandlerCount,
     [property: Id(3)] Guid ThrowerActivityInstanceId) : WorkflowEvent;
+
+/// <summary>
+/// A compensation throw reached a scope whose walk is still running. It waits for that walk and
+/// is dispatched again when it ends, so the same snapshots are not compensated twice (#1141).
+/// </summary>
+[GenerateSerializer, Alias("ev.CompensationThrowQueued")]
+public record CompensationThrowQueued(
+    [property: Id(0)] Guid? ScopeId,
+    [property: Id(1)] Guid ThrowerActivityInstanceId,
+    [property: Id(2)] string? TargetActivityRef) : WorkflowEvent;
 
 [GenerateSerializer, Alias("ev.CompensationHandlerSpawned")]
 public record CompensationHandlerSpawned(

@@ -4,8 +4,9 @@
 #
 # Aspire's compose publisher leaves every parameter empty in .env, expecting the operator
 # to fill them in before `docker compose up`. That's a poor first-run experience for a
-# release-asset bundle, so this script bakes in sensible defaults (random secrets,
-# version-pinned image refs, host:container port mappings).
+# release-asset bundle, so this script bakes in sensible defaults (version-pinned image refs,
+# host:container port mappings). The two passwords are the exception: they are left empty and
+# generated on the operator's machine by the bundled init-env.sh.
 #
 # Usage:
 #   ./postprocess-compose-bundle.sh <bundle-dir> <version>
@@ -39,15 +40,6 @@ fill_default() {
   fi
 }
 
-# Generate a random secret if `openssl` is available; otherwise fall back to /dev/urandom.
-gen_secret() {
-  if command -v openssl >/dev/null 2>&1; then
-    openssl rand -base64 24 | tr -d '\n='
-  else
-    head -c 18 /dev/urandom | base64 | tr -d '\n='
-  fi
-}
-
 fill_default FLEANS_CORE_IMAGE       "ghcr.io/nightbaker/fleans-api:${version}"
 fill_default FLEANS_MANAGEMENT_IMAGE "ghcr.io/nightbaker/fleans-web:${version}"
 fill_default FLEANS_MCP_IMAGE        "ghcr.io/nightbaker/fleans-mcp:${version}"
@@ -57,20 +49,45 @@ fill_default FLEANS_MANAGEMENT_PORT  "8080"
 fill_default FLEANS_MCP_PORT         "8080"
 fill_default CLUSTER_CLUSTER_ID      "fleans"
 fill_default CLUSTER_SERVICE_ID      "fleans"
-fill_default ORLEANS_REDIS_PASSWORD  "$(gen_secret)"
-fill_default POSTGRES_PASSWORD       "$(gen_secret)"
+# No passwords: a secret generated here would sit in a public release asset, the same for
+# everyone who downloads the release (#1184). ORLEANS_REDIS_PASSWORD and POSTGRES_PASSWORD
+# stay empty, the bundle carries init-env.sh, which generates them on the operator's machine,
+# and §2b makes Compose refuse to start while either is missing.
+cp "$(dirname "$0")/compose-bundle/init-env.sh" "$bundle_dir/init-env.sh"
+chmod +x "$bundle_dir/init-env.sh"
+# The bundle starts without authentication so it works as downloaded. The hosts refuse to do
+# that silently: the opt-out is spelled out here, next to the AUTH_* settings that replace it.
+fill_default AUTH_ALLOW_ANONYMOUS    "true"
+# Host interface the published ports bind to. Loopback by default: an unauthenticated admin UI
+# and API must not be reachable from the network unless the operator decides so.
+grep -q '^FLEANS_BIND_ADDRESS=' "$env_file" || printf 'FLEANS_BIND_ADDRESS=127.0.0.1\n' >> "$env_file"
 
 # 2) Host-port mappings — Aspire emits `ports: ["${FLEANS_CORE_PORT}"]` which Compose treats
 #    as "random host port → container port". Rewrite to fixed host bindings so the documented
 #    `localhost:8080` (Web admin UI) and `localhost:8081` (API) URLs work out of the box.
 #    Web is the primary user-facing service and gets 8080; API exposes the REST surface for
 #    automation/CI on 8081. MCP stays internal-only by default. Container-side stays
-#    parameterised via .env; only the host side is fixed.
+#    parameterised via .env; only the host side is fixed. Both bind to FLEANS_BIND_ADDRESS
+#    (.env, default 127.0.0.1); 0.0.0.0 publishes them on every interface.
 sed -i.bak \
-  -e 's|^      - "${FLEANS_MANAGEMENT_PORT}"$|      - "8080:${FLEANS_MANAGEMENT_PORT}"|' \
-  -e 's|^      - "${FLEANS_CORE_PORT}"$|      - "8081:${FLEANS_CORE_PORT}"|' \
+  -e 's|^      - "${FLEANS_MANAGEMENT_PORT}"$|      - "${FLEANS_BIND_ADDRESS:-127.0.0.1}:8080:${FLEANS_MANAGEMENT_PORT}"|' \
+  -e 's|^      - "${FLEANS_CORE_PORT}"$|      - "${FLEANS_BIND_ADDRESS:-127.0.0.1}:8081:${FLEANS_CORE_PORT}"|' \
   "$yaml_file"
 rm -f "$yaml_file.bak"
+
+# 2b) Required passwords: on the two services that own a password, `${VAR}` becomes
+#     `${VAR:?message}`, so `docker compose up` stops with the message instead of starting
+#     Redis and Postgres with an empty password. Only those two lines: Compose prints one
+#     error per reference, and the connection strings would add 28 more.
+msg='is not set. Run ./init-env.sh once before the first docker compose up'
+sed -i.bak \
+  -e "s|^      REDIS_PASSWORD: \"\${ORLEANS_REDIS_PASSWORD}\"$|      REDIS_PASSWORD: \"\${ORLEANS_REDIS_PASSWORD:?${msg}}\"|" \
+  -e "s|^      POSTGRES_PASSWORD: \"\${POSTGRES_PASSWORD}\"$|      POSTGRES_PASSWORD: \"\${POSTGRES_PASSWORD:?${msg}}\"|" \
+  "$yaml_file"
+rm -f "$yaml_file.bak"
+for key in ORLEANS_REDIS_PASSWORD POSTGRES_PASSWORD; do
+  grep -q "\${${key}:?" "$yaml_file" || { echo "::error::$key is not marked required in $yaml_file"; exit 1; }
+done
 
 # 3) POSTGRES_DB — Aspire's `.AddDatabase("fleans")` produces a connection string that
 #    references the "fleans" database, but the compose publisher does NOT emit a

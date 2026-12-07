@@ -44,6 +44,9 @@ Save this as `docker-compose.yml` and set `POSTGRES_PASSWORD` in a `.env` file n
 name: fleans
 
 x-fleans-env: &fleans-env
+  # No identity provider in this example: say so, or the hosts refuse to start. Remove it once
+  # Authentication__Authority is set (see the authentication reference).
+  Authentication__AllowAnonymous: "true"
   Persistence__Provider: Postgres
   ConnectionStrings__fleans: "Host=postgres;Database=fleans;Username=fleans;Password=${POSTGRES_PASSWORD:-fleans}"
   Fleans__Clustering__Provider: Postgres
@@ -74,28 +77,28 @@ services:
       retries: 20
 
   fleans:
-    image: ${FLEANS_API_IMAGE:-ghcr.io/nightbaker/fleans-api:0.15.0}
+    image: ${FLEANS_API_IMAGE:-ghcr.io/nightbaker/fleans-api:1.0.1-beta}
     environment:
       <<: *fleans-env
       Fleans__Role: Combined
       shutdownTimeoutSeconds: "50"
     stop_grace_period: 60s   # leave the membership table before SIGKILL
-    ports: ["8080:8080"]
+    ports: ["8081:8080"]
     healthcheck: *http-health
     depends_on:
       postgres: { condition: service_healthy }
     restart: unless-stopped
 
   fleans-web:
-    image: ${FLEANS_WEB_IMAGE:-ghcr.io/nightbaker/fleans-web:0.15.0}
+    image: ${FLEANS_WEB_IMAGE:-ghcr.io/nightbaker/fleans-web:1.0.1-beta}
     environment: *fleans-env
-    ports: ["8081:8080"]
+    ports: ["8080:8080"]
     depends_on:
       fleans: { condition: service_healthy }
     restart: unless-stopped
 
   fleans-plugins:
-    image: ${FLEANS_PLUGINS_IMAGE:-ghcr.io/nightbaker/fleans-plugins:0.15.0}
+    image: ${FLEANS_PLUGINS_IMAGE:-ghcr.io/nightbaker/fleans-plugins:1.0.1-beta}
     environment:
       Fleans__ExternalTaskWorker__EngineUrl: "http://fleans:8080"
       # The Camunda external-task plugin's table, in its own database on the same server.
@@ -114,8 +117,8 @@ echo "POSTGRES_PASSWORD=$(openssl rand -hex 16)" > .env
 docker compose up -d --wait
 ```
 
-The REST API is on <http://localhost:8080>, the admin UI on
-<http://localhost:8081>, and the plugin worker serves the Camunda `/engine-rest` API on
+The admin UI is on <http://localhost:8080>, the REST API on
+<http://localhost:8081> (the same ports as the Compose bundle), and the plugin worker serves the Camunda `/engine-rest` API on
 <http://localhost:8082>. Drop the `fleans-plugins` service if you don't use the plugins.
 
 To use a PostgreSQL server you already have, delete the `postgres` service and point
@@ -130,6 +133,10 @@ The same layout with the [Helm chart](/fleans/guides/self-host-helm/):
 # One engine silo, the admin UI and MCP, the custom-task worker — and one PostgreSQL. No Redis.
 persistence:
   provider: Postgres
+auth:
+  authority: https://idp.example.com/realms/fleans   # or allowAnonymous: true for a trial
+  clientId: fleans-web
+  clientSecretExistingSecret: fleans-oidc
 postgres:
   enabled: true          # or false + ConnectionStrings__fleans in extraEnv for your own server
 clustering:
@@ -147,8 +154,8 @@ plugins:
 ```
 
 ```bash
-gh release download v0.15.0 --repo nightBaker/fleans -p 'fleans-0.15.0.tgz'
-helm install fleans ./fleans-0.15.0.tgz -f values-single-postgres.yaml
+gh release download v1.0.1-beta --repo nightBaker/fleans -p 'fleans-1.0.1-beta.tgz'
+helm install fleans ./fleans-1.0.1-beta.tgz -f values-single-postgres.yaml
 ```
 
 The chart's engine silo runs in the `Core` role; with no `Worker` silos it runs scripts and the
@@ -173,9 +180,12 @@ read-model projector itself, exactly like `Combined`.
 
 Move to the [scalable layout](/fleans/guides/topology-scalable/) when you need more than one
 engine silo (availability or CPU), when PostgreSQL write load becomes the bottleneck, or when you
-want the admin UI's queries off the database that runs workflows. The move is configuration only,
-but until 1.0 there is **no data migration between layouts or releases**: start it on fresh
-databases, as described in [Upgrading](/fleans/guides/upgrading/).
+want the admin UI's queries off the database that runs workflows. More silos on the
+same release and the same database need no fresh start: stop the silo, switch the stream provider
+from Memory to a queue-backed one, and scale — see
+[Scale out in place](/fleans/guides/topology-scalable/#scale-out-in-place-same-release). Moving the
+journal to its own database or to Citus, and moving to a new release, have **no data migration**
+until 1.0: start those on fresh databases, as described in [Upgrading](/fleans/guides/upgrading/).
 
 ## See also
 

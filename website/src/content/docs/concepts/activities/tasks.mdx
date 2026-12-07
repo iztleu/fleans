@@ -6,8 +6,9 @@ sidebar:
 ---
 
 Tasks are the atomic units of work in a Fleans workflow. Each task maps to a `<bpmn:*Task>` element
-and runs exactly once per activation. Fleans supports four task variants; Send, Receive, Manual and
-Business Rule tasks are not implemented — see [Unsupported task types](#unsupported-task-types) below.
+and runs exactly once per activation. Fleans supports four task variants; a Manual task runs as a
+plain task, and Send, Receive and Business Rule tasks are rejected at deploy — see
+[Unsupported task types](#unsupported-task-types) below.
 
 See also: [BPMN Support matrix](/fleans/concepts/bpmn-support/) for the full coverage table.
 
@@ -89,10 +90,19 @@ back after completion.
   `if`.
 - `${name}` placeholders are rewritten to `_context.name`; bare names are **not**, so write
   `_context.amount`, not `amount`.
+- **No reflection**: `GetType()`, `typeof(…)` and anything that yields a `Type`, a method or an
+  assembly are refused, at deploy and at run time. A script works with values, not with the
+  runtime. Conditions and input/output mapping expressions follow the same rule.
+- **Variables hold plain data**: numbers, strings, booleans, dates, GUIDs, lists and objects of
+  those. A script that stores anything else, or grows the variables past four times
+  `Fleans:Variables:MaxSizeBytes`, fails.
 - Every script is compiled when the process is deployed: a script that does not compile rejects
   the deploy (`400`) and names the script task.
-- Any exception at run time (including a 10-second timeout) fails the activity with error code
-  **`500`**. A script cannot choose another error code — see
+- Scripts run in a separate expression process with a memory limit (128 MiB by default) and a
+  10-second timeout; a script that runs out of time or memory has its process stopped. See
+  [Expression isolation](/fleans/reference/configuration/#expression-isolation).
+- Any exception at run time (including the timeout or the memory limit) fails the activity with
+  error code **`500`**. A script cannot choose another error code — see
   [Error Handling](/fleans/guides/error-handling/#how-an-activity-fails).
 :::
 
@@ -212,7 +222,8 @@ it waits for `POST /Execution/complete-activity`, like a plain task — see
 
 ## Input/output mapping
 
-Every task type accepts `<fleans:ioMapping>`: inputs compute task-local variables from C#
+Plain, script, user and service tasks accept `<fleans:ioMapping>` (a manual task does not; the deploy
+fails if it has one): inputs compute task-local variables from C#
 expressions before the task runs, and outputs pick what it hands back to the process. See
 [Input/Output Mapping](/fleans/concepts/activities/io-mapping/).
 
@@ -220,9 +231,12 @@ expressions before the task runs, and outputs pick what it hands back to the pro
 
 ## Unsupported task types
 
-Send Task (`<bpmn:sendTask>`), Receive Task (`<bpmn:receiveTask>`), Manual Task
-(`<bpmn:manualTask>`) and Business Rule Task (`<bpmn:businessRuleTask>`) are **not implemented**.
-The converter does not recognise them: the element is skipped and every sequence flow to or from it
-is dropped, so the process **deploys without an error but with a gap** — a token that should reach
-the element stops where the dropped flow started. Model the step with a supported task instead (for
-example a service task for a send, or a message intermediate catch event for a receive).
+Send Task (`<bpmn:sendTask>`), Receive Task (`<bpmn:receiveTask>`) and Business Rule Task
+(`<bpmn:businessRuleTask>`) are **not implemented**. The deploy fails with an error that names the
+element (`sendTask 'notify' is not supported. …`). Model the step with a supported task instead (for
+example a service task for a send or a decision, or a message intermediate catch event for a
+receive).
+
+A Manual Task (`<bpmn:manualTask>`) is work done outside the engine, so it runs as a
+[plain task](#plain-task): the token waits until `POST /Execution/complete-activity` completes it.
+It does not accept `<fleans:ioMapping>`.

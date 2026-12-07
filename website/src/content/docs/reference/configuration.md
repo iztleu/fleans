@@ -22,10 +22,10 @@ Fleans configuration uses two notations that map onto each other via .NET's stan
 The mapping is mechanical: each `:` in a config key becomes `__` (double underscore) when the value is supplied as an environment variable. This is the behavior of [`EnvironmentVariablesConfigurationProvider`](https://learn.microsoft.com/en-us/dotnet/core/extensions/configuration-providers#environment-variable-configuration-provider) — the same convention every ASP.NET Core / .NET host uses, not a Fleans invention.
 
 ```bash
-# These three are equivalent:
-appsettings.json:    "Fleans": { "Role": "Worker" }
-CLI:                 dotnet run -- --Fleans:Role Worker
-env var:             Fleans__Role=Worker dotnet run
+# These are equivalent for the released images:
+docker run -e Fleans__Role=Worker ghcr.io/nightbaker/fleans-api:<version>
+# Helm / Kubernetes:   env: [{ name: Fleans__Role, value: Worker }]
+# appsettings.json:    "Fleans": { "Role": "Worker" }   (a .NET host you build yourself)
 ```
 
 For all keys below, the column "Env var" shows the double-underscore form; the column "Config key" shows the canonical colon form you'd put in `appsettings.json`.
@@ -64,7 +64,7 @@ The provider toggle. `Postgres` runs `MigrateAsync()` at startup; `Sqlite` runs 
 | --- | --- | --- | --- |
 | `Fleans__Variables__MaxSizeBytes` | `Fleans:Variables:MaxSizeBytes` | `Fleans.Application` | `1048576` (1 MiB) |
 
-The largest variables document, measured as JSON bytes, that one operation may pass to a workflow instance: start variables, activity completion variables (script tasks, custom tasks, REST), a user-task completion and a message delivery. The engine rejects a larger document before it applies anything. REST callers get `400 Bad Request`, and a script or custom task fails its activity. An activity failure that carries oversized variables still fails the activity, without those variables. Must be greater than `0`; the silo fails at startup otherwise. See [Variables and scope](/fleans/guides/variables-and-scope/#size-limit).
+The largest variables document, measured as JSON bytes, that one operation may pass to a workflow instance: start variables, activity completion variables (script tasks, custom tasks, REST), a user-task completion and a message delivery. The engine rejects a larger document before it applies anything. REST callers get `400 Bad Request`, and a script or custom task fails its activity. An activity failure that carries oversized variables still fails the activity, without those variables. The gRPC endpoints accept messages of up to twice this value (never less than 4 MB), and a script may not grow the variables past four times it. Must be greater than `0`; the silo fails at startup otherwise. See [Variables and scope](/fleans/guides/variables-and-scope/#size-limit).
 
 ### Workflow instances in memory
 
@@ -93,11 +93,28 @@ The projector writes the read model in batches: each silo that runs it groups th
 | `Fleans__Worker__EvaluatorKeyCount` | `Fleans:Worker:EvaluatorKeyCount` | `Fleans.Application` | `16` |
 | `Fleans__Worker__ScriptResultTimeout` | `Fleans:Worker:ScriptResultTimeout` | `Fleans.Application` | `00:00:30` |
 
-Conditions — gateway flows, complex-gateway activation, multi-instance completion and conditional events — are evaluated inside the workflow instance, with no network hop. Script tasks run on the script executor, a stateless worker placed on `Worker` / `Combined` silos — or, when the cluster has neither, on any silo (logged as Warning, EventId 11301): the instance dispatches the script to it and the executor reports the result back.
+Conditions — gateway flows, complex-gateway activation, multi-instance completion and conditional events — are evaluated by the workflow instance's own silo, with no network hop (in an expression process of that silo; see [Expression isolation](#expression-isolation)). Script tasks run on the script executor, a stateless worker placed on `Worker` / `Combined` silos — or, when the cluster has neither, on any silo (logged as Warning, EventId 11301): the instance dispatches the script to it and the executor reports the result back.
 
 `EvaluatorKeyCount` is how many grain keys the engine spreads script dispatches (and conditional start events' evaluations) over. A `Core` silo sends each key to one worker silo and keeps that choice, so the key count caps how many worker silos one core silo can use. Keep it well above the number of worker silos; a larger value only adds idle activations. On `Worker` / `Combined` silos every key runs locally. Set the same value on every silo. Must be greater than `0`; the silo fails at startup otherwise.
 
-`ScriptResultTimeout` is how long an instance waits for a dispatched script's result before it dispatches the script again — the dispatch or its result may have been lost with a silo. After 3 dispatches without a result the script task fails with a timeout, which an error boundary event can catch. A script may therefore run more than once; only its first result is applied. Keep it above the script timeout (10 s). Must be greater than `0`.
+`ScriptResultTimeout` is how long an instance waits for a dispatched script's result before it dispatches the script again — the dispatch or its result may have been lost with a silo. After 3 dispatches without a result the script task fails with a timeout, which an error boundary event can catch. A script may therefore run more than once; only its first result is applied. Keep it above the script timeout (`Fleans:Expressions:Timeout`, 10 s). Must be greater than `0`.
+
+### Expression isolation
+
+| Env var | Config key | Read at | Default |
+| --- | --- | --- | --- |
+| `Fleans__Expressions__Isolation` | `Fleans:Expressions:Isolation` | `Fleans.Infrastructure` (Core / Worker / Combined silos) | `Process` |
+| `Fleans__Expressions__Processes` | `Fleans:Expressions:Processes` | `Fleans.Infrastructure` | `2` |
+| `Fleans__Expressions__MemoryLimitMegabytes` | `Fleans:Expressions:MemoryLimitMegabytes` | `Fleans.Infrastructure` | `128` |
+| `Fleans__Expressions__Timeout` | `Fleans:Expressions:Timeout` | `Fleans.Infrastructure` | `00:00:10` |
+
+C# script tasks, conditions and compiled `ioMapping` expressions (`=…` sources other than a plain path or an integer) do not run in the silo's own process. Each silo starts up to `Processes` expression processes (`Fleans.ExpressionHost`, shipped in the `fleans-api` and `fleans-worker` images) the first time it needs one, and sends every evaluation to an idle one; when all are busy, evaluations wait their turn. Each process runs one evaluation at a time:
+
+- **Timeout:** an evaluation still running after `Timeout` is stopped by killing its process. The script task, the gateway or the mapping fails with a `TimeoutException`, which an error boundary event can catch, and the next evaluation gets a new process.
+- **Memory:** each process has a .NET heap limit of `MemoryLimitMegabytes`. An expression that needs more fails with "ran out of memory" and its process is replaced; the silo's own memory is not touched.
+- **No secrets:** the processes start with an empty environment (only time zone, locale and the .NET root are passed on), so connection strings and tokens set as environment variables of the silo are not theirs to read.
+
+Size the container memory for `Processes` × (`MemoryLimitMegabytes` + about 30 MB) on top of the silo: 316 MB with the defaults at worst, about 60 MB when no expression is misbehaving. More processes let more slow scripts run at once; a fast expression takes well under a millisecond, so two keep up with thousands of evaluations per second. `Isolation=None` evaluates in the silo's own process, as before 1.0: a runaway expression then keeps a thread busy until it ends and can exhaust the silo's memory. Use it only where every deployer is trusted. `Processes` must be at least `1`, `MemoryLimitMegabytes` at least `32` and `Timeout` positive; the first evaluation fails otherwise.
 
 ### Signals
 
@@ -118,6 +135,10 @@ How many buckets the subscriptions of one signal name are spread over. Each buck
 | `Fleans__Streaming__Kafka__Brokers` | `Fleans:Streaming:Kafka:Brokers` | `Fleans.ServiceDefaults` (binding) | — |
 | `Fleans__Streaming__Kafka__ConsumerGroup` | `Fleans:Streaming:Kafka:ConsumerGroup` | (binding) | `"fleans"` |
 | `Fleans__Streaming__Kafka__TopicPrefix` | `Fleans:Streaming:Kafka:TopicPrefix` | (binding) | `"fleans-"` |
+| `Fleans__Streaming__Kafka__EnableIdempotence` | `Fleans:Streaming:Kafka:EnableIdempotence` | (binding) | `true` — idempotent producer; requires `Acks=All`, checked at startup |
+| `Fleans__Streaming__Kafka__Acks` | `Fleans:Streaming:Kafka:Acks` | (binding) | `All` (`Leader` or `None` only with `EnableIdempotence=false`; a mismatch fails at startup, a value other than `All` logs Warning 11101) |
+| `Fleans__Streaming__Kafka__PollTimeout` | `Fleans:Streaming:Kafka:PollTimeout` | (binding) | `00:00:00.050` — how long one receiver poll waits for records |
+| `Fleans__Streaming__Kafka__AdminTimeout` | `Fleans:Streaming:Kafka:AdminTimeout` | (binding) | `00:00:10` — timeout of the Kafka metadata calls (topic check at startup, partition sync of the receivers) |
 | `Fleans__Streaming__Kafka__EnableDeadLetterQueue` | `Fleans:Streaming:Kafka:EnableDeadLetterQueue` | (binding) | `false` (see [Streaming](/fleans/reference/streaming/#poison-records-and-the-dead-letter-topic)) |
 | `Fleans__Streaming__Kafka__DeadLetterTopicSuffix` | `Fleans:Streaming:Kafka:DeadLetterTopicSuffix` | (binding) | `"-dlq"` |
 | `Fleans__Streaming__Kafka__DeliveryRetryWindow` | `Fleans:Streaming:Kafka:DeliveryRetryWindow` | (binding) | unset — `MaxEventDeliveryTime` applies |
@@ -146,9 +167,25 @@ Set on the engine silos, the same value on each. Every custom task goes to a wor
 
 Workers built on `Fleans.ExternalTasks.Sdk` read `Fleans:ExternalTaskWorker` (`EngineUrl`, `WorkerName`, `UseGrpcWeb`, `AccessToken`, `MaxConcurrentTasks`, `ReconnectDelay`) — see the [guide](/fleans/guides/external-workers/#3-write-a-net-worker).
 
+### Lifecycle events
+
+*Since v1.0.0-beta.* Set on the engine silos and the API hosts, the same value on each. See [Lifecycle events (gRPC)](/fleans/guides/lifecycle-events/).
+
+| Env var | Config key | Read at | Default |
+| --- | --- | --- | --- |
+| `Fleans__LifecycleEvents__RefreshInterval` | `Fleans:LifecycleEvents:RefreshInterval` | `Fleans.Application` | `00:00:01` |
+| `Fleans__LifecycleEvents__HeartbeatInterval` | `Fleans:LifecycleEvents:HeartbeatInterval` | `Fleans.Application` | `00:00:15` |
+| `Fleans__LifecycleEvents__SubscriberTimeout` | `Fleans:LifecycleEvents:SubscriberTimeout` | `Fleans.Application` | `00:00:45` |
+| `Fleans__LifecycleEvents__MaxQueuedEvents` | `Fleans:LifecycleEvents:MaxQueuedEvents` | `Fleans.Application` | `10000` |
+| `Fleans__LifecycleEvents__MaxSubscribers` | `Fleans:LifecycleEvents:MaxSubscribers` | `Fleans.Application` | `100` |
+
+`RefreshInterval` is how often each silo reloads the list of open subscriptions; a new subscription is told `Subscribed` two of these after it opens. `HeartbeatInterval` is how often an open subscription is renewed and sent a heartbeat; one not renewed for `SubscriberTimeout` (must be longer) is dropped, which bounds how long silos keep sending to a subscriber behind a crashed API host. `MaxQueuedEvents` is how many events wait for one slow subscriber before further ones are dropped. `MaxSubscribers` is how many open subscriber streams one API process accepts; a further `Subscribe` is refused with `RESOURCE_EXHAUSTED`. Invalid values fail at startup.
+
+Subscribers built on `Fleans.ExternalTasks.Sdk` read `Fleans:LifecycleEventSubscriber` (`EngineUrl`, `SubscriberName`, `EventTypes`, `WorkflowId`, `UseGrpcWeb`, `AccessToken`, `ReconnectDelay`) — see the [guide](/fleans/guides/lifecycle-events/#2-subscribe-from-net).
+
 ### Reminders (timers)
 
-Every pending BPMN timer is one Orleans reminder. Every silo — engine and custom worker hosts — must use the same provider.
+Every pending BPMN timer is one Orleans reminder. Every silo must use the same provider. Custom-task workers are not silos and need no reminder settings.
 
 | Env var | Config key | Read at | Default |
 | --- | --- | --- | --- |
@@ -168,7 +205,7 @@ Every pending BPMN timer is one Orleans reminder. Every silo — engine and cust
 
 ### Clustering (Orleans membership)
 
-The membership table decides which silo is alive. Every silo **and** every Orleans client (Web, MCP, custom worker hosts) of one cluster must use the same provider — the table is also the clients' gateway list.
+The membership table decides which silo is alive. Every silo **and** every Orleans client (Web, MCP, `Fleans.Api` with `Fleans:Role=Api`) of one cluster must use the same provider — the table is also the clients' gateway list.
 
 | Env var | Config key | Read at | Default |
 | --- | --- | --- | --- |
@@ -195,9 +232,13 @@ Redis is optional. A host connects to `ConnectionStrings:orleans-redis` — and 
 ```bash
 Fleans__Clustering__Provider=Postgres
 Fleans__Reminders__Provider=Postgres
-Fleans__Streaming__Provider=Kafka        # or AzureQueue; Memory for a single silo
-Persistence__Provider=Postgres           # required by the two Postgres providers
+# Or AzureQueue; Memory for a single silo
+Fleans__Streaming__Provider=Kafka
+# Required by the two Postgres providers
+Persistence__Provider=Postgres
 ```
+
+The [Compose bundle](/fleans/guides/self-host-docker-compose/) sets `Orleans__Clustering__ProviderType=Redis` on every service, which conflicts with `Fleans__Clustering__Provider=Postgres` (the host fails at startup); remove those `Orleans__Clustering__*` lines from its `docker-compose.yaml` before switching membership. An override file can still move reminders and streams.
 
 Without Redis the Web admin UI keeps its ASP.NET Core Data Protection keys (sign-in cookies) inside the process, so with OIDC enabled run one Web instance.
 
@@ -233,14 +274,16 @@ Auth keys are **per-host** — the API and the Web admin UI use different OIDC f
 
 | Env var | Config key | Read at | Applies to |
 | --- | --- | --- | --- |
+| `Authentication__AllowAnonymous` | `Authentication:AllowAnonymous` | `Fleans.Api`, `Fleans.Web`, `Fleans.Mcp` | `true` lets a host without `Authentication:Authority` start outside the `Development` environment. Default `false`: such a host fails at startup. See [Running without authentication](/fleans/reference/authentication/#running-without-authentication). |
 | `Authentication__Authority` | `Authentication:Authority` | `Fleans.Api`, `Fleans.Web`, `Fleans.Mcp` | **All HTTP hosts.** OIDC issuer URL. Setting this enables JWT enforcement on every API and MCP endpoint and OIDC sign-in on the admin UI. Auth disabled when missing. |
 | `Authentication__Audience` | `Authentication:Audience` | `Fleans.Api`, `Fleans.Mcp` | JWT `aud` claim the host requires. Default: `"fleans-api"` (API), `"fleans-mcp"` (MCP). Setting it on the Web host has no effect. |
 | `Authentication__RequireHttpsMetadata` | `Authentication:RequireHttpsMetadata` | `Fleans.Api`, `Fleans.Web`, `Fleans.Mcp` | Default `true`: the IdP's metadata must be served over HTTPS. Set `false` only for a local IdP on plain HTTP. |
-| `Authentication__RoleClaim` | `Authentication:RoleClaim` | `Fleans.Api`, `Fleans.Web` | Claim holding the caller's Fleans roles (`admin`, `operator`, `user`, `deployer`, `debugger`). Default: `"roles"`. Set the same value on both hosts. See [Authorization (roles)](/fleans/reference/authorization/). |
+| `Authentication__RoleClaim` | `Authentication:RoleClaim` | `Fleans.Api`, `Fleans.Web` | Claim holding the caller's Fleans roles (`admin`, `operator`, `user`, `deployer`, `debugger`, `worker`). Default: `"roles"`. Set the same value on both hosts. See [Authorization (roles)](/fleans/reference/authorization/). |
+| `Authentication__TaskTypesClaim` | `Authentication:TaskTypesClaim` | `Fleans.Api` | Claim listing the task types a `worker`-only caller may run over gRPC (task types or `*`-suffixed prefixes). Default `"fleans_task_types"`. See [External-task workers](/fleans/reference/authorization/#external-task-workers). |
 | `Authentication__ClientId` | `Authentication:ClientId` | `Fleans.Web` | **Web only.** OIDC client identifier for the Blazor Server admin UI. Setting on the API has no effect. |
 | `Authentication__ClientSecret` | `Authentication:ClientSecret` | `Fleans.Web` | **Web only.** OIDC client secret. Source from a Secret/Key Vault, not appsettings, in production. |
 | `Authentication__CookieExpireMinutes` | `Authentication:CookieExpireMinutes` | `Fleans.Web` | **Web only.** Lifetime of the sign-in cookie, sliding. Default `60`. |
-| `Authentication__UserIdClaim` | `Authentication:UserIdClaim` | `Fleans.Api` | Claim that identifies the caller for user-task claims and assignments. Default `"preferred_username"`. |
+| `Authentication__UserIdClaim` | `Authentication:UserIdClaim` | `Fleans.Api`, `Fleans.Web` | Claim that identifies the caller for user-task claims and assignments, and the reviewer name in the Admin UI. Default `"preferred_username"`; prefer a claim users cannot change (`sub`, `oid`). |
 | `Authentication__GroupsClaim` | `Authentication:GroupsClaim` | `Fleans.Api`, `Fleans.Web` | Claim holding the caller's groups, for user-task candidate groups and deploy reviewer groups. Default `"groups"`. Set the same value on both hosts. |
 | `Authentication__KnownProxies__N` | `Authentication:KnownProxies:N` | `Fleans.Web` | **Web only.** IP addresses of reverse proxies whose `X-Forwarded-For` / `X-Forwarded-Proto` are honoured, e.g. `Authentication__KnownProxies__0=10.0.0.5`. Default: none, so the headers are ignored. |
 | `Authentication__KnownNetworks__N` | `Authentication:KnownNetworks:N` | `Fleans.Web` | **Web only.** The same as CIDR ranges, e.g. `Authentication__KnownNetworks__0=10.0.0.0/8`. Behind a TLS-terminating proxy or Kubernetes Ingress set one of the two, or the admin UI builds an `http://` OIDC redirect URI. |
@@ -306,6 +349,8 @@ These are standard ASP.NET Core / .NET runtime keys, not Fleans-specific — lis
 | `Orleans__Endpoints__GatewayPort` | Port Orleans clients (Web, MCP, `Fleans:Role=Api`) connect to on every silo. Default `30000`. Silos only. |
 | `Orleans__Endpoints__AdvertisedIPAddress` | Address a silo writes into the membership table for the others to dial. Default: detected from the host's network interfaces. See [Running the containers yourself](/fleans/reference/deployment/#running-the-containers-yourself). |
 | `HTTP_PORTS` | Plain-port Kestrel binding, the same as `ASPNETCORE_HTTP_PORTS`; the images listen on `8080` by default. |
+| `Logging__LogLevel__Default` | Minimum log level, also for the OTLP log exporter. The `fleans-api`, `fleans-web` and `fleans-worker` images default to `Warning`; set `Information` to see the Information EventIds. Per category: `Logging__LogLevel__<category>` — see [Filtering by log level](/fleans/reference/troubleshooting-logs-debugging/#filtering-by-log-level). |
+| `Orleans__EnableDistributedTracing` | `true` makes Orleans emit a span per grain call (the `Microsoft.Orleans.*` activity sources). Off unless set; the Compose bundle sets it, the Helm chart does not (add it with `extraEnv`). |
 
 ## Deployment-specific cross-references
 
