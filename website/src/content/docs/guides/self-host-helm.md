@@ -29,13 +29,13 @@ render plain manifests for GitOps instead, see
 ## 1. Download the chart
 
 ```bash
-gh release download v1.0.1-beta --repo nightBaker/fleans -p 'fleans-*.tgz'
+gh release download v1.0.3-beta --repo nightBaker/fleans -p 'fleans-*.tgz'
 ```
 
 Or via curl:
 
 ```bash
-curl -LO https://github.com/nightBaker/fleans/releases/download/v1.0.1-beta/fleans-1.0.1-beta.tgz
+curl -LO https://github.com/nightBaker/fleans/releases/download/v1.0.3-beta/fleans-1.0.3-beta.tgz
 ```
 
 :::note[OCI publishing is deferred]
@@ -48,15 +48,15 @@ then, the GitHub-Release-asset path is the supported install vector.
 
 The release pipeline signs both the chart tarball (as a blob) and every container image (by manifest digest). Run two checks before `helm install`:
 
-**1. Verify the helm chart tarball.** Download `fleans-1.0.1-beta.tgz`, `fleans-1.0.1-beta.tgz.sig`, and `fleans-1.0.1-beta.tgz.crt` from the same GitHub Release, then:
+**1. Verify the helm chart tarball.** Download `fleans-1.0.3-beta.tgz`, `fleans-1.0.3-beta.tgz.sig`, and `fleans-1.0.3-beta.tgz.crt` from the same GitHub Release, then:
 
 ```bash
 cosign verify-blob \
-  --certificate fleans-1.0.1-beta.tgz.crt \
-  --signature   fleans-1.0.1-beta.tgz.sig \
+  --certificate fleans-1.0.3-beta.tgz.crt \
+  --signature   fleans-1.0.3-beta.tgz.sig \
   --certificate-identity-regexp "https://github.com/nightBaker/fleans/.github/workflows/release.yml@refs/tags/v.*" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  fleans-1.0.1-beta.tgz
+  fleans-1.0.3-beta.tgz
 ```
 
 **2. Verify each container image.** The chart pulls `fleans-api` (for the `core`, `worker` and `api` Deployments), `fleans-web` and `fleans-mcp`, plus `ghcr.io/nightbaker/fleans-plugins` when `plugins.enabled=true` (released from the separate [fleans-plugins](https://github.com/nightBaker/fleans-plugins) repository). The loop also checks `fleans-worker`, which the chart does not use but the Compose bundle does:
@@ -66,7 +66,7 @@ for SVC in api web worker mcp; do
   cosign verify \
     --certificate-identity-regexp "https://github.com/nightBaker/fleans/.github/workflows/release.yml@refs/tags/v.*" \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-    ghcr.io/nightbaker/fleans-$SVC:1.0.1-beta
+    ghcr.io/nightbaker/fleans-$SVC:1.0.3-beta
 done
 ```
 
@@ -75,7 +75,7 @@ For production Kubernetes installs, the recommended enforcement is the Sigstore 
 ## 2. Quick install
 
 ```bash
-helm install fleans ./fleans-1.0.1-beta.tgz \
+helm install fleans ./fleans-1.0.3-beta.tgz \
   --namespace fleans \
   --create-namespace \
   --set auth.allowAnonymous=true
@@ -111,7 +111,9 @@ objects are `core-fleans`, `fleans-core`, `fleans-web` and so on.
 | MCP server — Deployment + Service | `<fullname>-mcp` | `fleans-mcp` · 5200 | `mcp.enabled=true` |
 | Custom-task worker — Deployment (no Service) | `<fullname>-plugins` | `fleans-plugins` · 8080 | `plugins.enabled=false` |
 | PostgreSQL — StatefulSet + Service + password Secret | `<fullname>-postgres` | `postgres:16` · 5432 | `postgres.enabled=true` |
-| Redis — StatefulSet + Service | `<fullname>-redis` | `redis:7-alpine` · 6379 | `redis.enabled=true` |
+| Redis — StatefulSet + Service + password Secret | `<fullname>-redis` | `redis:7-alpine` · 6379 | `redis.enabled=true` |
+| NetworkPolicies — Redis, PostgreSQL, Core pods (and Worker pods with `worker.enabled`) | `<fullname>-redis`, `-postgres`, `-core`, `-worker` | — | `networkPolicy.enabled=true` |
+
 | Silo ServiceAccount + Role + RoleBinding | `<fullname>-silo` | — | `clustering.kubernetes.enabled=true` |
 | Ingress (to the admin UI only) | `<fullname>` | — | `ingress.enabled=false` |
 | HorizontalPodAutoscaler / KEDA `ScaledObject` | per silo Deployment | — | `*.autoscaling.enabled=false` |
@@ -138,7 +140,8 @@ on the install command line via `--set` or pass a `-f my-values.yaml` overlay.
 | `imagePullSecrets` | `[]` | Add `[{name: my-pull-secret}]` when mirroring images. |
 | `core.replicas` | `1` | Number of Core silos. |
 | `core.resources.requests` | `cpu: 250m, memory: 512Mi` | Right-sized for ~10 active workflows; bump for higher throughput. |
-| `core.resources.limits.memory` | `1Gi` | Hard cap. |
+| `core.resources.limits.memory` | `1Gi` | Hard cap. It covers the silo **and** its [expression processes](/fleans/reference/configuration/#expression-isolation), which run inside the same pod: size it as silo + `Processes` × (`MemoryLimitMegabytes` + about 30 MB), up to 316 MB extra with the defaults. Raise the limit when you raise either setting, or the whole silo is OOM-killed. The same applies to `worker.resources`. |
+
 | `api.enabled` | `false` | Set `true` to add `<fullname>-api`: REST only (`Fleans__Role=Api`), an Orleans client with no grains, behind its own Service. Scales REST apart from the silos. |
 | `api.replicas` | `2` | REST-only replicas when `api.enabled=true`. |
 | `worker.enabled` | `false` | Set `true` to run script tasks and the read-model projector on their own pods. While `false`, the core silos run them. |
@@ -425,7 +428,10 @@ The chart wires the Web pods' env from this `Secret`. The core, `api` and `mcp` 
 `auth.authority` must be reachable from the pods **and** equal to the tokens' `iss` claim — an IdP
 known by a public URL outside the cluster and an internal one inside is the most common reason for
 `401 invalid_token`; see [Issuer and reachability](/fleans/reference/authentication/#issuer-and-reachability). With auth on, the `plugins` worker needs a
-token as well: set `Fleans__ExternalTaskWorker__AccessToken` in `plugins.env`.
+token as well: set `Fleans__ExternalTaskWorker__ClientCredentials__TokenEndpoint`, `__ClientId` and
+`__ClientSecret` in `plugins.env` so it gets and renews the token from your IdP itself (see
+[Reach the API](/fleans/guides/external-workers/#1-reach-the-api); plugins 1.0.1-beta and earlier
+take only a fixed `Fleans__ExternalTaskWorker__AccessToken`).
 
 The admin UI honours forwarded headers only from the addresses in
 `Authentication:KnownProxies` / `Authentication:KnownNetworks`, and its session cookie is
@@ -538,7 +544,7 @@ What a default install leaves open, and what it hardens:
 
 ## 5. New releases and rollbacks
 
-Until 1.0.0 a new release starts on fresh, empty stores: `helm upgrade` to a new chart
+Until the 1.0.0 GA release a new release starts on fresh, empty stores: `helm upgrade` to a new chart
 version is not supported, because the data of the old release is not converted. Running
 instances and deployed definitions do not carry over. The steps (drain, back up, uninstall,
 delete the kept PVC and Secret, install) are in

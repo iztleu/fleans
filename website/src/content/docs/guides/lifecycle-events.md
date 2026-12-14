@@ -51,7 +51,11 @@ that call answers 404 right after the event, retry it shortly.
   is in effect (about two seconds after it opens). Every event journaled after that is sent, and
   no event comes before it. If the engine loses track of a subscription (for example, a silo
   restarts), it closes the stream rather than leave a silent gap; the subscriber reconnects and
-  gets a new `Subscribed`.
+  gets a new `Subscribed`. A subscription to an API process that already serves
+  `Fleans:LifecycleEvents:MaxSubscribers` streams is refused with `RESOURCE_EXHAUSTED`: retry
+  after a pause, as for a dropped stream, or raise the limit
+  ([Configuration](/fleans/reference/configuration/)).
+
   After every `Subscribed`, the first one and every reconnect, re-read the state you depend on
   through the REST API: that covers whatever happened while you were away.
 - **Order and duplicates.** Within one instance, `sequence` increases. Order by it, and drop
@@ -66,7 +70,8 @@ API instead: this stream is built for live notification.
 The gRPC service `fleans.lifecycle.v1.WorkflowLifecycleEvents` is served by the Fleans API on its
 HTTP endpoint, as plain gRPC and as gRPC-Web, next to the [external-task worker protocol](/fleans/guides/external-workers/).
 The default endpoint is cleartext HTTP/1.1, so a native (non-gRPC-Web) client needs TLS or an
-HTTP/2 endpoint — see [Plain gRPC needs HTTP/2](/fleans/guides/external-workers/#other-languages).
+HTTP/2 endpoint (since v1.0.3-beta, the image's h2c port 8082) — see
+[Plain gRPC needs HTTP/2](/fleans/guides/external-workers/#other-languages).
 A subscriber needs the **Operator** role when the API has `Authentication:Authority` set, because
 the events show every instance's user tasks. The timings are in the
 [configuration reference](/fleans/reference/configuration/#lifecycle-events).
@@ -120,7 +125,8 @@ Fleans__LifecycleEventSubscriber__EngineUrl=http://fleans-api:8080 dotnet run
 ```
 
 The subscriber binds `Fleans:LifecycleEventSubscriber` (`EngineUrl`, `SubscriberName`,
-`EventTypes`, `WorkflowId`, `UseGrpcWeb`, `AccessToken`, `ReconnectDelay`). It keeps one stream
+`EventTypes`, `WorkflowId`, `UseGrpcWeb`, `AccessToken` or
+[`ClientCredentials`](/fleans/guides/external-workers/#1-reach-the-api), `ReconnectDelay`). It keeps one stream
 open and re-subscribes after `ReconnectDelay` when it drops. The handler is resolved from a fresh
 DI scope for every call, and events are handled one at a time in the order they arrive. A handler
 that throws is logged; the event is not delivered again.
@@ -138,7 +144,10 @@ A typical flow after a user completes a task:
 
 ## 3. Subscribe from another language
 
-The contract is `workflow_lifecycle_events.proto`, shipped in the NuGet package under `protos/`.
+Generate a client from
+[`workflow_lifecycle_events.proto`](https://github.com/nightBaker/fleans/blob/main/src/Fleans/Fleans.ExternalTasks.Sdk/Protos/workflow_lifecycle_events.proto)
+(package `fleans.lifecycle.v1`; it imports `google/protobuf/timestamp.proto`, which ships with
+every protobuf toolchain). It is also in the `Fleans.ExternalTasks.Sdk` NuGet package under `protos/`.
 Call `Subscribe` with a `LifecycleSubscribeRequest`:
 
 | Field | Meaning |

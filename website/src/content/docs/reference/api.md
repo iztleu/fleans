@@ -57,7 +57,7 @@ A date without a time, such as `"2026-01-01"`, stays a string. To keep a date-ti
 
 ### `POST /Definitions/deploy`
 
-Deploys a BPMN process definition to the engine. The request body contains the raw BPMN XML as a string. On success the engine parses the XML, registers the process definition, and returns the assigned key and version number. If the same process ID is deployed again, the version is incremented automatically.
+Deploys a BPMN process definition to the engine. The request body contains the raw BPMN XML as a string. On success the engine parses the XML, registers the process definition, and returns the assigned key and version number. If the same process ID is deployed again with different XML, the version is incremented automatically. Deploying exactly the XML of the latest version again creates no version: the response carries that version and `"unchanged": true`, so a CI job or a sync loop can call deploy on every run. Any change to the text, even whitespace or a comment, counts as a new version.
 
 **Why this endpoint exists:** Before any workflow instance can be started, its process definition must be deployed. This endpoint is the programmatic entry point for uploading BPMN definitions. (The admin UI deploys through the cluster directly, not through this endpoint.)
 
@@ -78,9 +78,12 @@ Content-Type: application/json
 {
   "processDefinitionKey": "my-process",
   "version": 1,
-  "warnings": []
+  "warnings": [],
+  "unchanged": false
 }
 ```
+
+`unchanged` is `true` when the XML is identical to the latest version's; `version` is then that existing version, and nothing else happens (no new start-event registration, a disabled process stays disabled).
 
 **Error response (400)** — returned when `BpmnXml` is empty, is not well-formed XML, contains a DTD (`<!DOCTYPE …>`, which BPMN does not need), is longer than 10 MB of text, or is not a deployable BPMN model (e.g. no `<process>` element). The message carries the parser diagnostic:
 
@@ -196,6 +199,8 @@ Content-Type: application/json
   "reviewerGroups": ["release-managers"]
 }
 ```
+
+**Response (200)** — instead of `201`, when a `Pending` request already holds exactly the same `BpmnXml` and `DeployDisabled`: that request is returned and no new one is created, so submitting the same commit twice leaves one request for reviewers. An `Approved` request whose deploy failed does not count: submitting again creates a new request that tries the deploy again. A request whose XML is already the latest deployed version still goes through review; when it deploys, the deploy reports that version unchanged.
 
 `status` is `Pending`, `Approved` (approved; the deploy failed and `deployError` says why — `POST …/retry`), `Deployed` (`deployedVersion` set), `Rejected` or `Withdrawn`.
 
@@ -422,17 +427,17 @@ User-task endpoints expose the human-in-the-loop lifecycle of `<bpmn:userTask>` 
 
 **User Task operations summary**
 
-| Verb | Path | Surface | Auth | Success |
-| --- | --- | --- | --- | --- |
-| GET  | `/UserTasks`                            | Query    | optional | `200 OK` |
-| GET  | `/UserTasks/{activityInstanceId}`       | Query    | optional | `200 OK` |
-| POST | `/UserTasks/{activityInstanceId}/claim`    | Mutation | `UserId` from body (no auth) or token (JWT) | `200 OK` |
-| POST | `/UserTasks/{activityInstanceId}/unclaim`  | Mutation | NONE — see below | `200 OK` |
-| POST | `/UserTasks/{activityInstanceId}/complete` | Mutation | `UserId` from body (no auth) or token (JWT) | `200 OK` |
-| POST | `/UserTasks/{activityInstanceId}/fail`     | Mutation | `ErrorMessage` required in body | `200 OK` |
-| POST | `/UserTasks/{activityInstanceId}/cancel`   | Mutation | body optional | `200 OK` |
+| Verb | Path | Surface | Body | Role and caller check (auth on) | Success |
+| --- | --- | --- | --- | --- | --- |
+| GET  | `/UserTasks`                            | Query    | — | `user`; a caller without `operator` sees only the tasks it may claim or has claimed | `200 OK` |
+| GET  | `/UserTasks/{activityInstanceId}`       | Query    | — | `user`; a task the caller may not see answers `404` | `200 OK` |
+| POST | `/UserTasks/{activityInstanceId}/claim`    | Mutation | `UserId`, `UserGroups` (no auth only) | `user` + [who can claim](/fleans/guides/user-tasks/#who-can-claim) | `200 OK` |
+| POST | `/UserTasks/{activityInstanceId}/unclaim`  | Mutation | — | `user`; the user holding the claim, or `operator` | `200 OK` |
+| POST | `/UserTasks/{activityInstanceId}/complete` | Mutation | `UserId` (no auth only), `Variables` | `user`; the user holding the claim | `200 OK` |
+| POST | `/UserTasks/{activityInstanceId}/fail`     | Mutation | `ErrorMessage` (required), `ErrorCode` | `user`; the user holding the claim, or `operator` | `200 OK` |
+| POST | `/UserTasks/{activityInstanceId}/cancel`   | Mutation | `Reason` (optional) | `operator` | `200 OK` |
 
-`Auth` above refers to API-level JWT bearer auth, which is opt-in for the entire API — see [Authentication](/fleans/reference/authentication/#quick-start). With auth disabled, the `UserId` field in claim/complete bodies is trusted as the acting user. With JWT auth enabled, the acting user comes from the token's `Authentication:UserIdClaim` claim. The body `UserId` is then optional, and a value that differs from the token is rejected with `403`.
+The role column applies with API-level JWT bearer auth, which is opt-in for the entire API — see [Authentication](/fleans/reference/authentication/#quick-start) and [Authorization (roles)](/fleans/reference/authorization/). With auth disabled every role check allows everyone, and the `UserId` field in claim/complete bodies is trusted as the acting user. With JWT auth enabled, the acting user comes from the token's `Authentication:UserIdClaim` claim. The body `UserId` is then optional, and a value that differs from the token is rejected with `403`.
 
 #### Error response shapes
 
@@ -442,8 +447,10 @@ The User Task endpoints emit two distinct error wire shapes depending on which l
 | --- | --- | --- |
 | `400` (model-binding) | ASP.NET auto via `[ApiController]` + `AddProblemDetails()` | `application/problem+json` (RFC 7807) |
 | `400` (controller-emitted, e.g. `UserId is required`) | Custom `ErrorResponse` | `{"error":"..."}` |
+| `403` (role missing) | ASP.NET authorization | empty body |
+| `403` (caller check, e.g. not the claim holder, or a body `UserId` that differs from the token) | Custom `ErrorResponse` | `{"error":"..."}` |
 | `404` (task not found) | Custom `ErrorResponse` | `{"error":"..."}` |
-| `409` (wrong claimer / missing required outputs) | Custom `ErrorResponse` | `{"error":"..."}` (the two cases discriminate only by message text — see the `/complete` section below) |
+| `409` (claim rejected, or one of the `/complete` cases: task not claimed, claimed by another user, missing required outputs, undeclared outputs) | Custom `ErrorResponse` | `{"error":"..."}` (the cases differ only by message text — see the `/complete` section below) |
 | `5xx` (unhandled exception) | `GlobalExceptionHandler` ProblemDetails | `application/problem+json` (RFC 7807) |
 
 Property casing in the controller-emitted `{"error":"..."}` shape is camelCase — the Fleans API serializes via the System.Text.Json default policy.
@@ -542,6 +549,8 @@ Content-Type: application/json
 | Body field | Type | Required | Description |
 |---|---|---|---|
 | `UserId` | `string` | yes without auth; optional under JWT | Acting user. Under JWT the token's user is used, and a differing value returns `403`. |
+| `UserGroups` | `string[]` | no | The acting user's groups, checked against the task's `candidateGroups`. Read from the body only without auth; under JWT the groups come from the token's `Authentication:GroupsClaim` and this field is ignored. |
+
 
 **Success response (200)** — empty body.
 
@@ -828,9 +837,10 @@ Add this to your `appsettings.json` (or `appsettings.Production.json`):
 ```
 
 - **`Window`** — time window in seconds (default: 60)
-- **`PermitLimit`** — maximum requests per window per client IP (default: 100)
+- **`PermitLimit`** — maximum requests per window per caller (default: 100)
 
-The rate limiter uses a **fixed window** algorithm, partitioned by the client's `RemoteIpAddress`.
+The rate limiter uses a **fixed window** algorithm, partitioned per caller: the token's `sub` when the request is authenticated, otherwise the remote address.
+
 
 #### Policy → endpoint mapping
 

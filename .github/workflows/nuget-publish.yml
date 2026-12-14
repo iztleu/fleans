@@ -46,12 +46,12 @@ jobs:
       DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 'true'
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0   # SourceLink + git describe need full history
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '11.0.x'
 
@@ -111,7 +111,8 @@ jobs:
           mkdir -p artifacts/nuget
           for proj in \
             Fleans.ExternalTasks.Sdk/Fleans.ExternalTasks.Sdk.csproj \
-            Fleans.Assistant.Contracts/Fleans.Assistant.Contracts.csproj
+            Fleans.Assistant.Contracts/Fleans.Assistant.Contracts.csproj \
+            Fleans.Cli/Fleans.Cli.csproj
           do
             dotnet pack "$proj" \
               --configuration Release \
@@ -123,7 +124,7 @@ jobs:
 
       - name: Upload artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: nuget-packages-${{ steps.ver.outputs.version }}
           path: src/Fleans/artifacts/nuget/*
@@ -137,7 +138,7 @@ jobs:
       - name: NuGet login (OIDC to temporary API key)
         id: nuget
         if: github.event_name != 'workflow_dispatch' || inputs.version != '0.0.0-ci-test'
-        uses: NuGet/login@v1
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
         with:
           user: nightBaker   # nuget.org profile name that owns the policy (not an email)
 

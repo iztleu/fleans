@@ -16,11 +16,13 @@ using Fleans.Worker.Placement;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Orleans.EventSourcing.CustomStorage;
+using Orleans.Runtime;
 using Orleans.TestingHost;
 
 namespace Fleans.Application.Tests
 {
     [TestClass]
+    [DoNotParallelize] // StubProcessDefinitionRepository's store is static
     public class ProcessDefinitionGrainTests
     {
         private TestCluster _cluster = null!;
@@ -28,6 +30,7 @@ namespace Fleans.Application.Tests
         [TestInitialize]
         public void Setup()
         {
+            StubProcessDefinitionRepository.Clear();
             var builder = new TestClusterBuilder();
             builder.AddSiloBuilderConfigurator<SiloConfigurator>();
             _cluster = builder.Build();
@@ -47,7 +50,7 @@ namespace Fleans.Application.Tests
             var workflowId = "test-workflow-1";
             var processGrain = _cluster.GrainFactory.GetGrain<IProcessDefinitionGrain>(workflowId);
             await processGrain.DeployVersion(CreateSimpleWorkflow(workflowId), "<bpmn/>");
-            var latest = await processGrain.DeployVersion(CreateSimpleWorkflow(workflowId), "<bpmn/>");
+            var latest = await processGrain.DeployVersion(CreateSimpleWorkflow(workflowId), "<bpmn v='2'/>");
 
             // Act
             var definition = await processGrain.GetStartableDefinition();
@@ -55,6 +58,66 @@ namespace Fleans.Application.Tests
             // Assert
             Assert.IsNotNull(definition);
             Assert.AreEqual(latest.ProcessDefinitionId, definition.ProcessDefinitionId);
+        }
+
+        [TestMethod]
+        public async Task DeployVersion_WithTheLatestVersionsXml_ReturnsThatVersionAndCreatesNone()
+        {
+            // Arrange — a GitOps sync applies the same commit again (#1230)
+            var workflowId = "test-workflow-idempotent";
+            var processGrain = _cluster.GrainFactory.GetGrain<IProcessDefinitionGrain>(workflowId);
+            var v1 = await processGrain.DeployVersion(CreateSimpleWorkflow(workflowId), "<bpmn id='same'/>");
+
+            // Act
+            var again = await processGrain.DeployVersion(CreateSimpleWorkflow(workflowId), "<bpmn id='same'/>");
+            var changed = await processGrain.DeployVersion(CreateSimpleWorkflow(workflowId), "<bpmn id='changed'/>");
+            var backToFirst = await processGrain.DeployVersion(CreateSimpleWorkflow(workflowId), "<bpmn id='same'/>");
+
+            // Assert
+            Assert.IsFalse(v1.Unchanged);
+            Assert.IsTrue(again.Unchanged);
+            Assert.AreEqual(v1.ProcessDefinitionId, again.ProcessDefinitionId);
+            Assert.AreEqual(1, again.Version);
+            Assert.IsFalse(changed.Unchanged);
+            Assert.AreEqual(2, changed.Version);
+            Assert.IsFalse(backToFirst.Unchanged, "only the latest version counts: going back is a new version");
+            Assert.AreEqual(3, backToFirst.Version);
+        }
+
+        [TestMethod]
+        public async Task DeployVersion_WithTheLatestVersionsXml_AfterReactivation_CreatesNoVersion()
+        {
+            // Arrange — versions loaded at activation carry no XML (#860), so the comparison
+            // has to read the latest one's from storage.
+            var workflowId = "test-workflow-idempotent-reactivated";
+            var processGrain = _cluster.GrainFactory.GetGrain<IProcessDefinitionGrain>(workflowId);
+            var v1 = await processGrain.DeployVersion(CreateSimpleWorkflow(workflowId), "<bpmn id='kept'/>");
+            await _cluster.GrainFactory.GetGrain<IManagementGrain>(0).ForceActivationCollection(TimeSpan.Zero);
+
+            // Act
+            var again = await processGrain.DeployVersion(CreateSimpleWorkflow(workflowId), "<bpmn id='kept'/>");
+
+            // Assert
+            Assert.IsTrue(again.Unchanged);
+            Assert.AreEqual(v1.ProcessDefinitionId, again.ProcessDefinitionId);
+        }
+
+        [TestMethod]
+        public async Task DeployVersion_WithTheLatestVersionsXml_WhileDisabled_StaysDisabled()
+        {
+            // Arrange
+            var workflowId = "test-workflow-idempotent-disabled";
+            var processGrain = _cluster.GrainFactory.GetGrain<IProcessDefinitionGrain>(workflowId);
+            await processGrain.DeployVersion(CreateSimpleWorkflow(workflowId), "<bpmn/>");
+            await processGrain.Disable();
+
+            // Act
+            var again = await processGrain.DeployVersion(CreateSimpleWorkflow(workflowId), "<bpmn/>");
+
+            // Assert
+            Assert.IsTrue(again.Unchanged);
+            Assert.IsFalse(again.IsActive);
+            Assert.IsFalse(await processGrain.IsActive());
         }
 
         [TestMethod]
@@ -70,7 +133,7 @@ namespace Fleans.Application.Tests
             try
             {
                 await Assert.ThrowsAsync<InvalidOperationException>(
-                    () => processGrain.DeployVersion(CreateSimpleWorkflow(workflowId), "<bpmn/>"));
+                    () => processGrain.DeployVersion(CreateSimpleWorkflow(workflowId), "<bpmn v='2'/>"));
             }
             finally
             {
@@ -80,7 +143,7 @@ namespace Fleans.Application.Tests
             // Assert — the unsaved version is never served
             var latest = await processGrain.GetLatestDefinition();
             Assert.AreEqual(v1.ProcessDefinitionId, latest.ProcessDefinitionId);
-            var v2 = await processGrain.DeployVersion(CreateSimpleWorkflow(workflowId), "<bpmn/>");
+            var v2 = await processGrain.DeployVersion(CreateSimpleWorkflow(workflowId), "<bpmn v='2'/>");
             Assert.AreEqual(2, v2.Version, "the failed deploy took no version number");
         }
 
@@ -115,7 +178,7 @@ namespace Fleans.Application.Tests
             var workflowId = "test-workflow-versions";
             var processGrain = _cluster.GrainFactory.GetGrain<IProcessDefinitionGrain>(workflowId);
             var v1 = await processGrain.DeployVersion(CreateSimpleWorkflow(workflowId), "<bpmn/>");
-            await processGrain.DeployVersion(CreateSimpleWorkflow(workflowId), "<bpmn/>");
+            await processGrain.DeployVersion(CreateSimpleWorkflow(workflowId), "<bpmn v='2'/>");
 
             // Act
             var definition = await processGrain.GetStartableDefinition(v1.ProcessDefinitionId);
@@ -268,6 +331,7 @@ namespace Fleans.Application.Tests
         {
             public Task<IReadOnlyList<DeploymentRequestSummary>> GetDeploymentRequests(Fleans.Domain.States.DeploymentRequestStatus? status = null, int limit = 100) => throw new NotImplementedException();
             public Task<Fleans.Domain.States.DeploymentRequestState?> GetDeploymentRequest(Guid requestId) => throw new NotImplementedException();
+            public Task<Fleans.Domain.States.DeploymentRequestState?> FindOpenDeploymentRequest(string bpmnXml, bool deployDisabled) => throw new NotImplementedException();
             public Task<IReadOnlyList<ProcessVersionFingerprint>> GetVersionFingerprints(IReadOnlyCollection<string> processDefinitionKeys, bool latestOnly) => throw new NotImplementedException();
             public Task<InstanceStateSnapshot?> GetStateSnapshot(Guid workflowInstanceId) => Task.FromResult<InstanceStateSnapshot?>(null);
             public Task<int> GetMaxVersionByKeyAsync(string processDefinitionKey) => Task.FromResult(0);
@@ -294,7 +358,12 @@ namespace Fleans.Application.Tests
 
         private class StubProcessDefinitionRepository : IProcessDefinitionRepository
         {
-            private readonly Dictionary<string, ProcessDefinition> _store = new(StringComparer.Ordinal);
+            // Shared by the cluster's silos, as a database is: a grain that reactivates on the other
+            // silo must find the versions it saved. Cleared before each test.
+            private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, ProcessDefinition> _store =
+                new(StringComparer.Ordinal);
+
+            public static void Clear() => _store.Clear();
 
             public Task<ProcessDefinition?> GetByIdAsync(string processDefinitionId)
             {
@@ -302,10 +371,29 @@ namespace Fleans.Application.Tests
                 return Task.FromResult(def);
             }
 
+            // Like EfCoreProcessDefinitionRepository, the versions come back without their XML (#860).
             public Task<List<ProcessDefinition>> GetByKeyAsync(string processDefinitionKey) =>
                 Task.FromResult(_store.Values
                     .Where(d => d.ProcessDefinitionKey == processDefinitionKey)
-                    .OrderBy(d => d.Version).ToList());
+                    .OrderBy(d => d.Version)
+                    .Select(WithoutXml)
+                    .ToList());
+
+            private static ProcessDefinition WithoutXml(ProcessDefinition d)
+            {
+                var copy = new ProcessDefinition
+                {
+                    ProcessDefinitionId = d.ProcessDefinitionId,
+                    ProcessDefinitionKey = d.ProcessDefinitionKey,
+                    Version = d.Version,
+                    DeployedAt = d.DeployedAt,
+                    Workflow = d.Workflow,
+                    BpmnXml = string.Empty,
+                    ETag = d.ETag
+                };
+                copy.InheritStateFrom(d);
+                return copy;
+            }
 
             public Task<List<ProcessDefinition>> GetAllAsync() =>
                 Task.FromResult(_store.Values.ToList());
@@ -325,16 +413,17 @@ namespace Fleans.Application.Tests
             {
                 if (FailingKeys.Contains(definition.ProcessDefinitionKey))
                     throw new InvalidOperationException("Simulated update failure");
-                if (!_store.ContainsKey(definition.ProcessDefinitionId))
+                if (!_store.TryGetValue(definition.ProcessDefinitionId, out var existing))
                     throw new InvalidOperationException(
                         $"Process definition '{definition.ProcessDefinitionId}' not found.");
-                _store[definition.ProcessDefinitionId] = definition;
+                // Like the real repository, an update changes only the active flag.
+                if (definition.IsActive) existing.Enable(); else existing.Disable();
                 return Task.CompletedTask;
             }
 
             public Task DeleteAsync(string processDefinitionId)
             {
-                _store.Remove(processDefinitionId);
+                _store.TryRemove(processDefinitionId, out _);
                 return Task.CompletedTask;
             }
         }

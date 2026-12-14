@@ -123,6 +123,7 @@ export default defineConfig({
             { label: 'Recommended for scale', slug: 'guides/topology-scalable' },
             { label: 'Docker Compose', slug: 'guides/self-host-docker-compose' },
             { label: 'Helm Chart', slug: 'guides/self-host-helm' },
+            { label: 'GitOps: deploy BPMN from git', slug: 'guides/gitops' },
             { label: 'Other platforms (ECS, VMs, Docker)', slug: 'reference/deployment' },
             { label: 'High availability', slug: 'reference/high-availability' },
             { label: 'Backup and restore', slug: 'guides/backup-restore' },
@@ -145,6 +146,8 @@ export default defineConfig({
             { label: 'Streaming providers', slug: 'reference/streaming' },
             { label: 'Observability', slug: 'reference/observability' },
             { label: 'Assistant backend contract', slug: 'reference/assistant-backend-contract' },
+            { label: 'Versioning and support', slug: 'reference/versioning-and-support' },
+
           ],
         },
         {

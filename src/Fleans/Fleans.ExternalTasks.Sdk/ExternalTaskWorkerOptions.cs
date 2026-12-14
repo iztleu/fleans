@@ -17,17 +17,26 @@ public sealed class ExternalTaskWorkerOptions
     /// <summary>
     /// Speak gRPC-Web (HTTP/1.1) instead of gRPC (HTTP/2). Default <c>true</c>: it works against
     /// any Fleans API endpoint and through HTTP/1.1 proxies. Set <c>false</c> when the endpoint
-    /// speaks HTTP/2 — TLS, or a Kestrel endpoint configured with <c>Protocols=Http2</c>.
+    /// speaks HTTP/2 — TLS, or the API image's cleartext HTTP/2 port 8082.
     /// </summary>
     public bool UseGrpcWeb { get; set; } = true;
 
     /// <summary>
     /// Bearer token sent with every call, for an API with <c>Authentication:Authority</c> set.
-    /// <see cref="AccessTokenProvider"/> wins when both are set.
+    /// <see cref="AccessTokenProvider"/> wins when both are set. Not together with <see cref="ClientCredentials"/>.
     /// </summary>
     public string? AccessToken { get; set; }
 
-    /// <summary>Supplies a (fresh) bearer token per call, e.g. from a client-credentials flow.</summary>
+    /// <summary>
+    /// Gets the bearer token from an identity provider (Keycloak, for example) with a
+    /// client-credentials grant, and renews it before it expires. Not together with <see cref="AccessToken"/>.
+    /// </summary>
+    public ClientCredentialsOptions? ClientCredentials { get; set; }
+
+    /// <summary>
+    /// Supplies a (fresh) bearer token per call. Set from <see cref="ClientCredentials"/> when that is
+    /// configured; one set in code wins.
+    /// </summary>
     public Func<CancellationToken, ValueTask<string?>>? AccessTokenProvider { get; set; }
 
     /// <summary>Tasks run at the same time; further assignments wait in this process. Default 32.</summary>

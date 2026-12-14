@@ -57,7 +57,8 @@ Environment variable: `Authentication__RoleClaim=roles`.
   namespaced (for example `https://fleans/roles`), set `Authentication:RoleClaim` to it.
 
 Service accounts need a role too. A CI pipeline that deploys needs `deployer`. An
-[external-task worker](/fleans/guides/external-workers/) (`Fleans__ExternalTaskWorker__AccessToken`)
+[external-task worker](/fleans/guides/external-workers/) (`Fleans__ExternalTaskWorker__AccessToken`, or
+`Fleans__ExternalTaskWorker__ClientCredentials__*` to [get the token itself](/fleans/guides/external-workers/#1-reach-the-api))
 needs `worker` and a [task-type grant](#external-task-workers) (or `operator`, which may run every task type). Another environment's Admin UI that [promotes](/fleans/guides/deployments/#environments-and-promotion)
 versions here calls `POST /Deployments/requests` and reads `/Definitions/latest` and `/Deployments/requests`,
 so its client-credentials identity needs `deployer` and `operator`.
@@ -94,6 +95,11 @@ Submitting a deployment request needs `deployer` (or `admin`) because, when
 
 `worker` grants only the external-task worker gRPC service: every REST endpoint returns `403` to a
 token whose only role is `worker`, and the Admin UI shows *Access denied*.
+
+The token role `worker` is unrelated to the silo role `Worker` (`Fleans__Role=Worker`, the silo
+that runs script tasks and the read-model projector — see [Deployment](/fleans/reference/deployment/)).
+One is who a caller is, the other is what a silo hosts.
+
 
 ## External-task workers
 
@@ -206,6 +212,7 @@ A call without the role fails with an *Access denied* tool error.
 | `403` only on deploy | The caller has no `deployer` (or `admin`) role. |
 | `403` only on disable, enable, migrate or purge | The caller is an `operator`. These need `admin`. |
 | Worker `Subscribe` fails with `PermissionDenied` | The token has only `worker`, and a task type the host registers is missing from `fleans_task_types` (or `Authentication:TaskTypesClaim`). The error names the missing types. |
-| Worker `CompleteTask` fails with `PermissionDenied` | Another identity received the task. Every replica of a worker host must use the same client id. |
+| Worker `CompleteTask` fails with `PermissionDenied` | Another identity received the task. Every replica of a worker host must present the same identity: the token's `sub` (with client credentials, the client's service account), or its client id when the token has no `sub`. In practice, give all replicas the same client credentials. |
+
 | Admin UI shows *Access denied* after sign-in | The ID token or UserInfo has no role. With Keycloak, turn on *Add to ID token* or *Add to userinfo* on the roles mapper. |
 | Roles are in the token but still `403` | The values differ in case (`Admin`), or the roles are nested, like Keycloak's `realm_access.roles`. Fleans reads only one top-level claim. |

@@ -25,17 +25,17 @@ The release workflow attaches `docker-compose-v<VER>.zip` to every GitHub
 Release. Download it via the `gh` CLI:
 
 ```bash
-gh release download v1.0.1-beta --repo nightBaker/fleans -p 'docker-compose-*.zip'
+gh release download v1.0.3-beta --repo nightBaker/fleans -p 'docker-compose-*.zip'
 ```
 
 Or, without the `gh` CLI, fetch the asset directly:
 
 ```bash
-curl -LO https://github.com/nightBaker/fleans/releases/download/v1.0.1-beta/docker-compose-v1.0.1-beta.zip
+curl -LO https://github.com/nightBaker/fleans/releases/download/v1.0.3-beta/docker-compose-v1.0.3-beta.zip
 ```
 
 :::note[Future-tag references]
-The literal `v1.0.1-beta` above is the release this guide was written for. Substitute the
+The literal `v1.0.3-beta` above is the release this guide was written for. Substitute the
 current release tag from the [releases page](https://github.com/nightBaker/fleans/releases) when
 you run these commands.
 :::
@@ -49,7 +49,7 @@ for SVC in api web worker mcp; do
   cosign verify \
     --certificate-identity-regexp "https://github.com/nightBaker/fleans/.github/workflows/release.yml@refs/tags/v.*" \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-    ghcr.io/nightbaker/fleans-$SVC:1.0.1-beta
+    ghcr.io/nightbaker/fleans-$SVC:1.0.3-beta
 done
 ```
 
@@ -65,7 +65,7 @@ Each `cosign verify` exits 0 and prints a JSON object containing a `Bundle` bloc
 </figure>
 
 ```bash
-unzip docker-compose-v1.0.1-beta.zip -d fleans
+unzip docker-compose-v1.0.3-beta.zip -d fleans
 cd fleans
 ./init-env.sh
 docker compose up -d
@@ -75,7 +75,10 @@ docker compose ps
 `init-env.sh` runs once per installation. The bundle is a public download, so it carries no
 passwords: the script writes a random `ORLEANS_REDIS_PASSWORD` and `POSTGRES_PASSWORD` (192 bits
 each) into `.env` on your machine and restricts the file to your user. Without them
-`docker compose up` stops with `required variable POSTGRES_PASSWORD is missing a value`. Running
+`docker compose up` stops with an error that starts with `required variable` and names
+`ORLEANS_REDIS_PASSWORD` or `POSTGRES_PASSWORD` (whichever Compose checks first), followed by the
+bundle's hint `is not set. Run ./init-env.sh once before the first docker compose up`.
+ Running
 the script again keeps the passwords it finds. To choose your own, write them into `.env`
 instead; use letters and digits only, because the same value goes into connection strings and a
 Redis URL.
@@ -91,13 +94,14 @@ that are the same for everyone who downloaded that release. Replace both before 
 | --- | --- | --- | --- |
 | `fleans-management` | 8080 | 8080 | Blazor Server admin UI |
 | `fleans-core` | 8080 | 8081 | Orleans silo in the `Core` role + REST API (`/Definitions`, `/Execution`, `/Instances`, …) |
+| `fleans-core` | 8082 | 8082 | Cleartext HTTP/2 (h2c) for native gRPC [custom-task workers](/fleans/guides/external-workers/#other-languages). Since v1.0.3-beta. |
 | `fleans-mcp` | 8080 | (internal) | MCP server for AI-agent integration |
 | `fleans-worker` | (none) | (internal) | Worker silo: script tasks and the read-model projector |
 | `orleans-redis` | 6379 | (internal) | Orleans clustering, reminders and stream queues |
 | `postgres` | 5432 | (internal) | Workflow event store + read model |
 | `compose-dashboard` | 18888 | (random) | Aspire dashboard: the logs, traces and metrics of every Fleans container |
 
-The two host ports are published on `127.0.0.1` only: the bundle starts without
+The host ports are published on `127.0.0.1` only: the bundle starts without
 authentication, so the admin UI and the API are reachable from this machine and nowhere else.
 To serve other machines, turn on [authentication](/fleans/reference/authentication/) (the
 `AUTH_*` variables below) and set `FLEANS_BIND_ADDRESS=0.0.0.0` in `.env`, or keep the loopback
@@ -285,7 +289,7 @@ not only to read and write rows.
 
 ## 6. Moving to a new release
 
-Until 1.0.0 a new release starts on fresh, empty stores — there is no in-place upgrade.
+Until the 1.0.0 GA release a new release starts on fresh, empty stores — there is no in-place upgrade.
 Running instances and deployed definitions of the old release do not carry over. The
 steps (drain, back up, `docker compose down -v`, unpack the new bundle, `up`) are in
 [Upgrading](/fleans/guides/upgrading/#docker-compose-bundle).

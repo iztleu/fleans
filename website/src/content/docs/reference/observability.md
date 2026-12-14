@@ -275,7 +275,7 @@ What that gets you:
 
 - **`Microsoft.Orleans.Runtime`** — internal Orleans request flow, including grain method invocation (caller silo → callee silo), and built-in resilience around grain calls.
 - **`Microsoft.Orleans.Application`** — application-level grain call activity, including exceptions thrown by grain code.
-- **`Fleans`** — Fleans-defined activity source. Declared and registered today; plugin authors can attach their own spans via `FleansDiagnostics.ActivitySource`. The instance migration service opens one `fleans.instance.migrate_batch` span per request (tags `fleans.migration.request_id`, `.target`, `.dry_run`, `.instances`). Dedicated per-event spans for engine-internal lifecycle (timer fired, message correlated, compensation walk advanced, custom task plugin executed) are a follow-up.
+- **`Fleans`** — Fleans-defined activity source. Declared and registered today; plugin authors can attach their own spans via `FleansDiagnostics.ActivitySource`. The instance migration service opens one `fleans.instance.migrate_batch` span per request (tags `fleans.migration.request_id`, `.target`, `.dry_run`, `.instances`). The custom-task dispatcher opens one `fleans.task.dispatch` span per task it hands to a worker (tags `fleans.process_id`, `fleans.process_version`, `fleans.task_type`, `fleans.activity_id`, `fleans.process_instance_id`); a .NET worker continues the trace with `fleans.task.execute` on the `Fleans.ExternalTasks` source — see [External workers → Traces](/fleans/guides/external-workers/#traces). Dedicated per-event spans for other engine-internal lifecycle (timer fired, message correlated, compensation walk advanced) are a follow-up.
 - **ASP.NET Core** — incoming HTTP request spans for the API and the Web management app, with route + status code attributes.
 - **HttpClient** — outbound HTTP, useful for observing calls made by plugins (e.g. the [REST Caller plugin](https://github.com/nightBaker/fleans-plugins)) on a host that exports these traces.
 
@@ -289,7 +289,7 @@ The Orleans Dashboard is served by the Web admin UI (`fleans-web`; the service i
 
 **It is only mapped in two cases**, because without authentication it would expose cluster internals to anyone who can reach the UI:
 
-- **Web authentication is on** — both `Authentication__Authority` and `Authentication__ClientId` are set on `fleans-web` (see [Authentication](/fleans/reference/authentication/)). The dashboard then sits behind the same OIDC login as the rest of the UI.
+- **Web authentication is on** — both `Authentication__Authority` and `Authentication__ClientId` are set on `fleans-web` (see [Authentication](/fleans/reference/authentication/)). The dashboard then sits behind the same OIDC login as the rest of the UI, and only callers with the `admin` role get in; everyone else gets `403`.
 - **The environment is `Development`** (`ASPNETCORE_ENVIRONMENT=Development` on `fleans-web`). The dashboard is then open to anyone, and the host logs a warning at startup.
 
 Neither the Compose bundle nor the Helm chart sets either by default, so on a default install `/dashboard` returns 404. Use the [OTLP metrics](#metrics-opentelemetry) instead, or enable Web authentication.
@@ -320,6 +320,8 @@ When `Authentication:Authority` and `Authentication:ClientId` are both configure
 1. Anonymous request → 302 → IdP login.
 2. IdP callback → cookie issued.
 3. Bounce to `/dashboard?<original-querystring>`.
+4. A signed-in caller without the `admin` role → 403.
+
 
 See [Authentication § Behaviour when enabled](/fleans/reference/authentication/#behaviour-when-enabled) for the full guard.
 

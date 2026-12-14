@@ -35,6 +35,10 @@ A custom-task worker built on [`Fleans.ExternalTasks.Sdk`](#worker-packages-on-n
 **.NET 11** (`net11.0`); a worker in another language needs only gRPC over HTTP/2 — see
 [External workers](/fleans/guides/external-workers/). The engine images carry their own runtime.
 
+Which of these versions are tested, which component versions work together and which releases get
+fixes: [Versioning and support](/fleans/reference/versioning-and-support/).
+
+
 ## Worker packages on NuGet
 
 Fleans publishes [`Fleans.ExternalTasks.Sdk`](https://www.nuget.org/packages/Fleans.ExternalTasks.Sdk/) to nuget.org on every tagged GitHub Release. It is the supported way to write a custom-task worker in .NET: a plain generic host that connects to the API over gRPC, with no Orleans dependency and no engine source dependency. It is not needed to run the engine itself.
@@ -45,6 +49,8 @@ Fleans publishes [`Fleans.ExternalTasks.Sdk`](https://www.nuget.org/packages/Fle
 | [`Fleans.Plugins.RestCaller`](https://www.nuget.org/packages/Fleans.Plugins.RestCaller/) | Not an engine package: released from [fleans-plugins](https://github.com/nightBaker/fleans-plugins) on the same version track. The `<serviceTask type="rest-call">` handler. |
 
 `Fleans.Worker`, `Fleans.Application.Abstractions` and `Fleans.Domain.Abstractions` are no longer published.
+
+The same releases publish the [`Fleans.Cli`](https://www.nuget.org/packages/Fleans.Cli/) dotnet tool, the `fleans` command that deploys BPMN files from git. See [GitOps: deploy BPMN from git](/fleans/guides/gitops/).
 
 ### Starter template
 
@@ -60,8 +66,8 @@ The **[`fleans-custom-worker-example`](https://github.com/nightBaker/fleans-cust
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Fleans.ExternalTasks.Sdk" Version="1.0.1-beta" />
-    <PackageReference Include="Fleans.Plugins.RestCaller" Version="1.0.1-beta" />
+    <PackageReference Include="Fleans.ExternalTasks.Sdk" Version="1.0.3-beta" />
+    <PackageReference Include="Fleans.Plugins.RestCaller" Version="1.0.3-beta" />
   </ItemGroup>
 </Project>
 ```
@@ -90,9 +96,10 @@ Every Fleans package you install from nuget.org carries nuget.org's **repository
 
 ```bash
 # Resolve the package, then verify the signature on the restored .nupkg in your global packages cache.
-dotnet add package Fleans.ExternalTasks.Sdk
+dotnet add package Fleans.ExternalTasks.Sdk --version 1.0.3-beta
 dotnet nuget verify --all \
-  ~/.nuget/packages/fleans.externaltasks.sdk/<version>/fleans.externaltasks.sdk.<version>.nupkg
+  ~/.nuget/packages/fleans.externaltasks.sdk/1.0.3-beta/fleans.externaltasks.sdk.1.0.3-beta.nupkg
+
 ```
 
 `verify --all` exits `0` and reports a valid **repository** signature; it fails (`NU3004`) if the package is unsigned or has been tampered with after nuget.org signed it.

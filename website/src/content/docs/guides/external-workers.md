@@ -22,7 +22,7 @@ Fleans engine ── TaskAssignment ──▶ worker (Subscribe: one server stre
 
 | | Workers (gRPC) | [REST completion only](/fleans/guides/service-tasks/) |
 |---|---|---|
-| Worker language | any gRPC client; .NET SDK | any |
+| Worker language | any gRPC client; .NET SDK, [Go example](#example-a-worker-in-go) | any |
 | How the worker finds work | Fleans streams it to the worker | your own channel |
 | Typed parameters in the editor | yes, announced by the worker | no |
 | Listed in the custom-task catalog | yes, while connected | no |
@@ -32,12 +32,28 @@ For a .NET tutorial, see [Writing custom tasks](/fleans/guides/writing-custom-ta
 ## 1. Reach the API
 
 There is nothing to turn on. The gRPC service is served by `Fleans.Api` on its HTTP endpoint, as
-plain gRPC (HTTP/2) and as gRPC-Web (HTTP/1.1, which passes any proxy). When the API has
+plain gRPC (HTTP/2) and as gRPC-Web (HTTP/1.1, which passes any proxy); for plain gRPC over
+cleartext see [Other languages](#other-languages). When the API has
 `Authentication:Authority` set, workers send a bearer token like any other API client. Give each
 worker host its own client with the `worker` role and only the task types it runs; see
 [External-task workers](/fleans/reference/authorization/#external-task-workers). A worker that
 defers tasks and reports them over REST needs `operator` instead. The
 timeouts are in the [configuration reference](/fleans/reference/configuration/#external-tasks).
+
+The .NET SDK can get that token itself: set `ClientCredentials` (below) and it runs the OAuth 2.0
+client-credentials grant against your identity provider, then renews the token before it expires.
+For Keycloak, make the worker a confidential client with *Service accounts roles* on, give its
+service account the `worker` role, and set:
+
+```bash
+Fleans__ExternalTaskWorker__ClientCredentials__TokenEndpoint=https://keycloak.example.com/realms/fleans/protocol/openid-connect/token
+Fleans__ExternalTaskWorker__ClientCredentials__ClientId=plugins-host
+Fleans__ExternalTaskWorker__ClientCredentials__ClientSecret=<client secret>
+```
+
+The token still has to carry the `fleans-api` audience and the roles claim Fleans reads; see
+[Authorization](/fleans/reference/authorization/) for the Keycloak mappers. `ClientCredentials` is
+not in `Fleans.ExternalTasks.Sdk` 1.0.1-beta and earlier; there, pass a token in `AccessToken`.
 
 ## 2. Model the task
 
@@ -198,6 +214,8 @@ type can differ during a rolling upgrade.
 | `WorkerName` | `{machine}-{pid}` | Shown in the custom-task catalog; unique per process. |
 | `UseGrpcWeb` | `true` | gRPC-Web over HTTP/1.1 works against any endpoint and proxy. Set `false` for native gRPC when the endpoint speaks HTTP/2. |
 | `AccessToken` | — | Bearer token for an API with authentication on (or set `AccessTokenProvider` in code). The token needs the `worker` role with a grant for every task type the host registers, or `operator` / `admin` ([roles](/fleans/reference/authorization/#external-task-workers)). |
+| `ClientCredentials:TokenEndpoint`, `:ClientId`, `:ClientSecret` | — | Instead of `AccessToken`: get the token with a client-credentials grant (client id and secret sent with HTTP basic authentication) and renew it 30 s before it expires (at half its lifetime, if shorter). All three are required once one is set; setting `AccessToken` as well fails at startup. An `AccessTokenProvider` set in code wins. |
+| `ClientCredentials:Scope` | — | Space-separated scopes to request; unset for the client's default scopes. |
 | `MaxConcurrentTasks` | `32` | Tasks run at once; further assignments wait in the process. |
 | `ReconnectDelay` | `5s` | Pause before subscribing again after the connection drops. |
 
@@ -207,8 +225,8 @@ picked at random.
 ## Other languages
 
 :::caution[Plain gRPC needs HTTP/2]
-The released images serve cleartext HTTP/1.1 on port 8080 (the Compose bundle publishes it as
-`8081`). gRPC-Web works there, which is why the .NET SDK defaults to `UseGrpcWeb=true`, but a
+Port 8080 of the API image (the Compose bundle publishes it as `8081`) serves cleartext
+HTTP/1.1. gRPC-Web works there, which is why the .NET SDK defaults to `UseGrpcWeb=true`, but a
 native gRPC client (grpcio, grpc-js, grpc-go, grpc-java) against `http://localhost:8081` fails,
 because cleartext native gRPC needs an HTTP/2 endpoint. Pick one:
 
@@ -233,6 +251,17 @@ because cleartext native gRPC needs an HTTP/2 endpoint. Pick one:
   Native clients then connect to `localhost:8082` without TLS (h2c).
 :::
 
+:::note[Since v1.0.3-beta]
+The API image serves cleartext HTTP/2 (h2c) on port **8082** by itself (`Fleans__Grpc__H2cPort`,
+see [Configuration](/fleans/reference/configuration/#external-tasks)), so the override above is no
+longer needed. The Compose bundle publishes it as `localhost:8082`; the Helm chart as the `grpc`
+port of the `fleans-core` (and `fleans-api`) Service. Point the client at it without TLS, e.g.
+`grpc.insecure_channel("localhost:8082")` or
+`grpc.NewClient("localhost:8082", grpc.WithTransportCredentials(insecure.NewCredentials()))`.
+**Delete the override when you upgrade**: its `8082:8082` mapping and the bundle's own collide, and
+`docker compose up` fails with "port is already allocated".
+:::
+
 Generate a client from
 [`external_task_worker.proto`](https://github.com/nightBaker/fleans/blob/main/src/Fleans/Fleans.ExternalTasks.Sdk/Protos/external_task_worker.proto)
 (package `fleans.externaltasks.v1`, also shipped in the `Fleans.ExternalTasks.Sdk` NuGet
@@ -245,6 +274,42 @@ package under `protos/`). The loop is:
    `FailTask` (with a BPMN error `code`), quoting the assignment's `task_token`. Or call `DeferTask`
    when the outcome [comes later](#tasks-that-finish-later).
 3. When the stream drops, subscribe again after a pause.
+
+Limits the engine enforces on this loop:
+
+- `Subscribe` takes at most **256** `task_types` (each at most 128 characters) and a `worker_name`
+  of at most 256 characters; more answers `InvalidArgument`.
+- Each stream queues at most **1024** commands that the worker has not read yet. While the queue
+  is full, new assignments to this worker are refused and go to another worker; a cancellation
+  that cannot be queued closes the stream, so a worker that stops reading gets disconnected.
+- With authentication on, `CompleteTask`, `FailTask` and `DeferTask` from an identity other than
+  the one the task was dispatched to answer `PermissionDenied`; the task stays with its worker.
+  `Subscribe` answers `PermissionDenied` for task types the token does not grant.
+
+### Example: a worker in Go
+
+[`examples/go-worker`](https://github.com/nightBaker/fleans-plugins/tree/main/examples/go-worker)
+in fleans-plugins is a runnable worker built from the protocol file with grpc-go, as a starting
+point to copy (there is no Go SDK). It implements the task type `go-greet`: it reads the `name`
+input, returns `{"greeting": "Hello, <name>!"}`, and fails with the BPMN error `GREET_REFUSED` for
+`nobody`. It follows the loop above: one `Subscribe` stream, tasks run concurrently up to a limit,
+exactly one report per task (a panic or plain error fails it with code `500`), a cancellation or a
+dropped stream leaves the task unreported, and it subscribes again after a pause. It ships a BPMN
+process with an error boundary for `GREET_REFUSED`.
+
+Against the Compose bundle, it connects to the h2c port (since v1.0.3-beta; on v1.0.2-beta and earlier,
+add the override above first):
+
+```bash
+git clone https://github.com/nightBaker/fleans-plugins
+cd fleans-plugins/examples/go-worker
+FLEANS_ENGINE_URL=http://localhost:8082 go run .
+```
+
+`go-greet` then appears in the custom-task catalog with a typed `Name` input. Deploying and
+starting the example process, the bearer token and the other settings are in its
+[README](https://github.com/nightBaker/fleans-plugins/blob/main/examples/go-worker/README.md).
+
 
 ## Delivery contract
 
@@ -317,3 +382,37 @@ has no version or contract: a pinned version on the task is ignored and its inpu
 | 9326 / 9327 | Information | A worker's task type entered / left the custom-task catalog |
 
 `GET /custom-tasks/{taskType}` lists the connected workers of a type under `siloNames`.
+
+### Traces
+
+Each task gets two spans with the same attributes, so a trace backend can tell which process,
+version and BPMN task a call came from:
+
+| Span | Where | Kind |
+|---|---|---|
+| `fleans.task.dispatch` | engine, activity source `Fleans` | Client — from assigning the task until its outcome |
+| `fleans.task.execute` | .NET worker, activity source `Fleans.ExternalTasks` | Server — the handler run; calls it makes are its children |
+
+| Attribute | Example |
+|---|---|
+| `fleans.process_id` | `payment_v3` (the process definition key) |
+| `fleans.process_version` | `4` (absent for an instance started without a deployed definition) |
+| `fleans.task_type` | `payment.charge` |
+| `fleans.activity_id` | `Activity_Charge` |
+| `fleans.process_instance_id` | the instance id |
+
+The engine sends its span's W3C trace context in `TaskAssignment.traceparent`, so the worker's
+span continues the engine's trace. A failed handler marks both spans as errors. The
+attributes hold identifiers only, never variables or inputs. To export the worker's spans, add
+its source to the worker's OpenTelemetry tracing:
+
+```csharp
+builder.Services.AddOpenTelemetry().WithTracing(t => t
+    .AddSource(ExternalTaskDiagnostics.ActivitySourceName)
+    .AddHttpClientInstrumentation()
+    .AddOtlpExporter());
+```
+
+`fleans.process_id`, `fleans.process_version` and `fleans.task_type` are low-cardinality: add them as
+span-metrics dimensions (Tempo's metrics generator: `span_metrics.dimensions`) to count calls per
+task type and process version.

@@ -345,7 +345,7 @@ public class WorkflowQueryService : IWorkflowQueryService
         page = page.Normalize();
         await using var db = await _dbContextFactory.CreateDbContextAsync();
 
-        // Layer 1: provider-specific base query. PG injects JSON-text LIKE conditions via
+        // Layer 1: provider-specific base query. PG injects array containment conditions via
         // raw SQL (FromSqlInterpolated); SQLite returns a plain AsQueryable() and relies on
         // the in-memory filter path below. See IUserTaskFilterStrategy / #415.
         // "Pending" excludes terminal tasks. Completed / failed / cancelled tasks keep their
@@ -500,6 +500,19 @@ public class WorkflowQueryService : IWorkflowQueryService
     {
         await using var db = await _dbContextFactory.CreateDbContextAsync();
         return await db.DeploymentRequests.FirstOrDefaultAsync(r => r.Id == requestId);
+    }
+
+    public async Task<DeploymentRequestState?> FindOpenDeploymentRequest(string bpmnXml, bool deployDisabled)
+    {
+        await using var db = await _dbContextFactory.CreateDbContextAsync();
+        // Open requests are few, so the XML comparison only runs on a handful of rows. Only Pending
+        // counts: an Approved request is one whose deploy failed, and a resubmit should try again.
+        return await db.DeploymentRequests
+            .Where(r => r.Status == DeploymentRequestStatus.Pending
+                && r.DeployDisabled == deployDisabled
+                && r.BpmnXml == bpmnXml)
+            .OrderBy(r => r.RequestedAt)
+            .FirstOrDefaultAsync();
     }
 
     // Registered events (#754). The subscription tables grow with every instance parked on a
