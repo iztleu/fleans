@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace Fleans.Cli.Tests;
 
 [TestClass]
@@ -22,8 +24,11 @@ public class CliAppTests
     [TestCleanup]
     public void Cleanup() => _dir.Dispose();
 
+    private readonly List<TimeSpan> _waits = new();
+
     private Task<int> Run(params string[] args) =>
-        CliApp.RunAsync(args, _out, _err, name => _env.GetValueOrDefault(name), _api, _dir.Path);
+        CliApp.RunAsync(args, _out, _err, name => _env.GetValueOrDefault(name), _api, _dir.Path,
+            (wait, _) => { _waits.Add(wait); return Task.CompletedTask; });
 
     /// <summary>Three processes: one the server lacks, one it runs older, one it runs as is.</summary>
     private void ThreeProcesses()
@@ -148,6 +153,37 @@ public class CliAppTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Apply_WhenAnApprovedDeployFails_ReportsFailureAndContinuesWithOtherFiles(bool detailed)
+    {
+        ThreeProcesses();
+        _api.FailedDeployKey = "changed-process";
+
+        var exit = detailed
+            ? await Run("apply", "processes", "--deploy-disabled", "--detailed-exitcode")
+            : await Run("apply", "processes", "--deploy-disabled");
+
+        Assert.AreEqual(CliApp.Failure, exit);
+        StringAssert.Contains(_err.ToString(), "changed-process");
+        StringAssert.Contains(_err.ToString(), "Invalid expression");
+        StringAssert.Contains(_out.ToString(), "new-process: request");
+        StringAssert.Contains(_out.ToString(), "0 applied, 1 pending, 1 failed");
+    }
+
+    [TestMethod]
+    public async Task Apply_WithDetailedExitCode_ReturnsThreeForPendingReview()
+    {
+        _dir.Write("p.bpmn", TestBpmn.Process("order-process"));
+        _api.RequestAlreadyOpen = true;
+
+        var exit = await Run("apply", "--deploy-disabled", "--detailed-exitcode");
+
+        Assert.AreEqual(3, exit);
+        StringAssert.Contains(_out.ToString(), "0 applied, 1 pending, 0 failed");
+    }
+
+    [TestMethod]
     public async Task Apply_DeployDisabled_GoesThroughARequest_WhichCarriesTheFlag()
     {
         _dir.Write("p.bpmn", TestBpmn.Process("order-process"));
@@ -173,6 +209,42 @@ public class CliAppTests
         Assert.IsTrue(_api.Requests.Where(r => r.PathAndQuery.StartsWith("/api/", StringComparison.Ordinal))
             .All(r => r.Authorization == "Bearer issued-token"));
         StringAssert.Contains(_api.Requests.Last().Body!, "\"requestedBy\":null");
+    }
+
+    [TestMethod]
+    public async Task Apply_WhenADeployConflictIsNotAboutApprovals_ReportsItAndSubmitsNoRequest()
+    {
+        _dir.Write("p.bpmn", TestBpmn.Process("order-process"));
+        _api.DeployConflicts = true;
+
+        Assert.AreEqual(CliApp.Failure, await Run("apply"));
+
+        StringAssert.Contains(_err.ToString(), "error: order-process (p.bpmn): HTTP 409: The request conflicts with the current state.");
+        Assert.IsFalse(_api.Requests.Any(r => r.PathAndQuery == "/api/Deployments/requests"));
+    }
+
+    [TestMethod]
+    public async Task Apply_WhenRateLimited_WaitsAsTheServerAsks_AndRetries()
+    {
+        _dir.Write("p.bpmn", TestBpmn.Process("order-process"));
+        _api.Throttled = 2;
+
+        Assert.AreEqual(CliApp.Success, await Run("apply"), _err.ToString());
+
+        CollectionAssert.AreEqual(new[] { TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(3) }, _waits);
+        StringAssert.Contains(_out.ToString(), "order-process: deployed v1");
+    }
+
+    [TestMethod]
+    public async Task Apply_WhenStillRateLimitedAfterTheLastRetry_Fails()
+    {
+        _dir.Write("p.bpmn", TestBpmn.Process("order-process"));
+        _api.Throttled = 100;
+
+        Assert.AreEqual(CliApp.Failure, await Run("apply"));
+
+        Assert.AreEqual(FleansApiClient.MaxRetries, _waits.Count);
+        StringAssert.Contains(_err.ToString(), "HTTP 429");
     }
 
     [TestMethod]
@@ -266,5 +338,84 @@ public class CliAppTests
 
         Assert.AreEqual(CliApp.UsageError, await Run("plan"));
         StringAssert.Contains(_err.ToString(), "--server");
+    }
+
+    [TestMethod]
+    public async Task JsonPlan_ReportsActionsAndCurrentVersions()
+    {
+        ThreeProcesses();
+
+        var exit = await Run("plan", "processes", "--output", "json", "--detailed-exitcode");
+
+        Assert.AreEqual(CliApp.ChangesPending, exit);
+        using var document = JsonDocument.Parse(_out.ToString());
+        var result = document.RootElement;
+        Assert.AreEqual(exit, result.GetProperty("exitCode").GetInt32());
+        var workflows = result.GetProperty("workflows").EnumerateArray()
+            .ToDictionary(w => w.GetProperty("key").GetString()!);
+        Assert.AreEqual("create", workflows["new-process"].GetProperty("action").GetString());
+        Assert.AreEqual("update", workflows["changed-process"].GetProperty("action").GetString());
+        Assert.AreEqual(3, workflows["changed-process"].GetProperty("currentVersion").GetInt32());
+        Assert.AreEqual("unchanged", workflows["same-process"].GetProperty("action").GetString());
+    }
+
+    [TestMethod]
+    public async Task JsonApply_ReportsPendingAndFailedRequestsInOneDocument()
+    {
+        ThreeProcesses();
+        _api.FailedDeployKey = "changed-process";
+
+        var exit = await Run("apply", "processes", "--output", "json", "--deploy-disabled");
+
+        Assert.AreEqual(CliApp.Failure, exit);
+        using var document = JsonDocument.Parse(_out.ToString());
+        var summary = document.RootElement.GetProperty("summary");
+        Assert.AreEqual(1, summary.GetProperty("pending").GetInt32());
+        Assert.AreEqual(1, summary.GetProperty("failed").GetInt32());
+        Assert.AreEqual(1, summary.GetProperty("unchanged").GetInt32());
+        var failed = document.RootElement.GetProperty("workflows").EnumerateArray()
+            .Single(w => w.GetProperty("status").GetString() == "failed");
+        Assert.AreEqual("Invalid expression", failed.GetProperty("error").GetString());
+        Assert.AreNotEqual(Guid.Empty, failed.GetProperty("requestId").GetGuid());
+    }
+
+    [TestMethod]
+    public async Task JsonApply_ReportsDeployedVersionWithoutCredentialsOrXml()
+    {
+        _dir.Write("order.bpmn", TestBpmn.Process("order-process"));
+        _env["FLEANS_TOKEN"] = "private-token";
+
+        var exit = await Run("apply", "--output", "json");
+
+        Assert.AreEqual(CliApp.Success, exit);
+        using var document = JsonDocument.Parse(_out.ToString());
+        var workflow = document.RootElement.GetProperty("workflows")[0];
+        Assert.AreEqual("deployed", workflow.GetProperty("status").GetString());
+        Assert.AreEqual(1, workflow.GetProperty("deployedVersion").GetInt32());
+        Assert.DoesNotContain("private-token", _out.ToString());
+        Assert.IsFalse(workflow.TryGetProperty("xml", out _));
+    }
+
+    [TestMethod]
+    [DataRow("validate", false)]
+    [DataRow("plan", true)]
+    public async Task JsonErrors_AreMachineReadable(string command, bool serverError)
+    {
+        _dir.Write("order.bpmn", serverError ? TestBpmn.Process("order-process") : "<broken>");
+        _api.ServesHtml = serverError;
+
+        var exit = await Run(command, "--output", "json");
+
+        Assert.AreEqual(CliApp.Failure, exit);
+        using var document = JsonDocument.Parse(_out.ToString());
+        Assert.AreEqual(1, document.RootElement.GetProperty("errors").GetArrayLength());
+        Assert.IsFalse(string.IsNullOrEmpty(_err.ToString()));
+    }
+
+    [TestMethod]
+    public async Task UnsupportedOutputFormat_IsRejectedBeforeDeployment()
+    {
+        Assert.AreEqual(CliApp.UsageError, await Run("apply", "--output", "yaml"));
+        Assert.IsEmpty(_api.Requests);
     }
 }
