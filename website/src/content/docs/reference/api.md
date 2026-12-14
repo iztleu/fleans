@@ -254,6 +254,8 @@ Content-Type: application/json
 
 #### Starting a specific version
 
+Since v1.0.4-beta.
+
 `WorkflowId` always starts the latest version. If a new version is deployed between the moment a client looks the process up and the moment it starts it, the client gets the new version. A client that records which version it started, retries a start, or keeps starting an older version while a new one is being checked can pin the version with `ProcessDefinitionId`, as Camunda 7 clients do with `POST /process-definition/{id}/start`:
 
 1. Look up the version's id: `GET /Definitions?filters=ProcessDefinitionKey==my-process&sorts=-Version&pageSize=1` returns the latest version, with its `processDefinitionId`.
@@ -321,13 +323,15 @@ Content-Type: application/json
 **Error responses**
 
 - **400** — `{"error": "MessageName is required"}`, or an invalid `BusinessId` (ProblemDetails)
-- **400** — `CorrelationKeys` together with `CorrelationKey`, empty, with a blank name or value, or containing `businessId` (ProblemDetails)
+- **400** — `CorrelationKeys` together with `CorrelationKey`, empty, with a blank name or value, containing `businessId`, or with one entry and no `BusinessId` (ProblemDetails)
 - **400** — a blank `IdempotencyKey`, or one that makes `MessageName` + `/` + the URL-escaped key longer than 1024 characters (ProblemDetails)
 - **404** — `{"error": "No subscription or start event found for message 'payment-received'"}` — no workflow instance is waiting for this message and correlation key, and no enabled process has a message start event for it
 
 #### Scoping a message to a business id
 
-With `BusinessId` set, the message is delivered only to an instance with that business id. One with another business id, or none, answers exactly like no subscription: `404` (or the message start events, if any match). A message keyed by several values (`correlationKey="= businessId, signActionId"` in the BPMN) takes the variables in `CorrelationKeys` and the business id in `BusinessId`:
+Since v1.0.4-beta.
+
+With `BusinessId` set, the message is delivered only to an instance with that business id. One with another business id, or none, is treated exactly like no subscription: the request goes on to message start events, so one that matches starts a new instance (`200`), and without one the answer is `404`. A message keyed by several values (`correlationKey="= businessId, signActionId"` in the BPMN) takes the variables in `CorrelationKeys` and the business id in `BusinessId`:
 
 ```json
 POST /Execution/message
@@ -340,7 +344,7 @@ Content-Type: application/json
 }
 ```
 
-`CorrelationKeys` holds one entry per name the BPMN lists, in any order, except `businessId`. See [Correlating by several values](/fleans/guides/message-correlation/#correlating-by-several-values).
+`CorrelationKeys` holds one entry per name the BPMN lists, in any order, except `businessId`. A single entry needs `BusinessId`; for a one-variable key send `CorrelationKey`. See [Correlating by several values](/fleans/guides/message-correlation/#correlating-by-several-values).
 
 #### Retrying a message
 
