@@ -126,7 +126,19 @@ public partial class ProcessDefinitionGrain : Grain, IProcessDefinitionGrain
 
         // Saved before it is served: an instance must never journal a definition id that a failed
         // save left unpersisted, or it could not activate again (#852).
-        await _repository.SaveAsync(definition);
+        try
+        {
+            await _repository.SaveAsync(definition);
+        }
+        catch
+        {
+            // The store may hold a version this activation does not know: another activation of
+            // the key saved it (the unique key-and-version index rejected ours, #1224). Reload
+            // from storage on the next call rather than fail every later deploy the same way.
+            LogDeploySaveFailed(processDefinitionKey, nextVersion);
+            DeactivateOnIdle();
+            throw;
+        }
         _byId[processDefinitionId] = definition;
         _versions.Add(definition);
 
@@ -224,11 +236,13 @@ public partial class ProcessDefinitionGrain : Grain, IProcessDefinitionGrain
     public Task<IWorkflowDefinition?> GetStartableDefinition(string? processDefinitionId = null)
     {
         var key = this.GetPrimaryKeyString();
-        var latest = GetLatestDefinitionOrThrow(key);
-
-        var definition = latest;
-        if (processDefinitionId is not null && !_byId.TryGetValue(processDefinitionId, out definition))
+        // A named version is checked first, so an unknown id answers with its own message even
+        // when nothing is deployed under its key: a REST client tells it from an unknown key (#1239).
+        if (processDefinitionId is not null && !_byId.ContainsKey(processDefinitionId))
             throw new KeyNotFoundException($"Process definition with id '{processDefinitionId}' is not registered.");
+
+        var latest = GetLatestDefinitionOrThrow(key);
+        var definition = processDefinitionId is null ? latest : _byId[processDefinitionId];
 
         // Enabled/disabled is a property of the process key, held on its latest version.
         if (!latest.IsActive)
@@ -479,6 +493,9 @@ public partial class ProcessDefinitionGrain : Grain, IProcessDefinitionGrain
 
     [LoggerMessage(EventId = 6000, Level = LogLevel.Information, Message = "Deployed workflow {WorkflowKey} as {ProcessDefinitionId} version {Version}")]
     private partial void LogDeployedWorkflow(string workflowKey, string processDefinitionId, int version);
+
+    [LoggerMessage(EventId = 6008, Level = LogLevel.Warning, Message = "Deploy of {WorkflowKey} version {Version} was not saved; the grain reloads its versions from storage on the next call")]
+    private partial void LogDeploySaveFailed(string workflowKey, int version);
 
     [LoggerMessage(EventId = 6007, Level = LogLevel.Information, Message = "Deploy of {WorkflowKey} unchanged: same BPMN XML as {ProcessDefinitionId} version {Version}, no new version")]
     private partial void LogDeployUnchanged(string workflowKey, string processDefinitionId, int version);
